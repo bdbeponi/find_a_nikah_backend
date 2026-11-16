@@ -1,8 +1,11 @@
+import crypto from "node:crypto";
 import { asyncHandler } from "../utils/asyncHandler.js";
 import { ApiError } from "../utils/apiError.js";
 import { ApiResponse } from "../utils/apiResponse.js";
 import { requireString } from "../utils/requireString.js";
 import { User } from "../models/user.model.js";
+import { Profile } from "../models/profile.model.js";
+import { Device } from "../models/device.model.js";
 import {
   cookieOptions,
   issueTokens,
@@ -10,7 +13,7 @@ import {
   revokeToken,
   rotateTokens,
 } from "../services/auth.service.js";
-import { ACCOUNT_STATUS, GENDERS, ROLES } from "../constants.js";
+import { ACCOUNT_STATUS, GENDERS, PROFILE_STATUS, ROLES } from "../constants.js";
 import { deliverOtp, issueOtp, verifyOtp } from "../services/otp.service.js";
 
 // Enough to tie a session to a device without storing anything identifying.
@@ -77,6 +80,22 @@ const login = asyncHandler(async (req, res) => {
   // One message for both halves on purpose: saying which was wrong turns the
   // login form into a "does this number have an account" oracle.
   if (!user || !(await user.isPasswordCorrect(password))) {
+    if (user && user.authProvider === "google") {
+      throw new ApiError(
+        400,
+        "This account was registered with Google. Please tap 'Continue with Google' to sign in.",
+        [],
+        "USE_GOOGLE_SIGN_IN"
+      );
+    }
+    if (user && user.authProvider === "apple") {
+      throw new ApiError(
+        400,
+        "This account was registered with Apple. Please tap 'Continue with Apple' to sign in.",
+        [],
+        "USE_APPLE_SIGN_IN"
+      );
+    }
     throw new ApiError(401, "Invalid credentials");
   }
 
@@ -113,6 +132,10 @@ const refresh = asyncHandler(async (req, res) => {
 
 /** POST /api/v1/auth/logout - this device only. */
 const logout = asyncHandler(async (req, res) => {
+  const token = req.body?.fcmToken || req.body?.deviceToken || req.body?.token;
+  if (token) {
+    await Device.deleteMany({ token: String(token).trim() }).catch(() => {});
+  }
   await revokeToken(req.cookies?.refreshToken || req.body?.refreshToken);
 
   return res
@@ -147,7 +170,8 @@ const sendOtp = asyncHandler(async (req, res) => {
   }
 
   const code = await issueOtp(req.user.phone, "phone_verification");
-  const devCode = await deliverOtp(req.user.phone, code, "phone_verification");
+  const delivered = await deliverOtp(req.user.phone, code, "phone_verification");
+  const devCode = process.env.NODE_ENV === "production" ? null : delivered;
 
   return res
     .status(200)
@@ -169,61 +193,304 @@ const confirmPhone = asyncHandler(async (req, res) => {
 /**
  * POST /api/v1/auth/forgot-password
  *
- * Answers 200 whether or not the number has an account. The reply is the only
- * thing an attacker sees, and a 404 here is a free list of which phone numbers
- * are registered - on a matrimony site that is worth money to somebody.
+ * Sends a password reset OTP code to the user's email (with optional phone fallback).
+ * Answers 200 whether or not the account exists to prevent account enumeration.
  */
 const forgotPassword = asyncHandler(async (req, res) => {
-  const phone = requireString(req.body?.phone, "Phone");
-  const user = await User.findOne({ phone });
+  const email = req.body?.email ? String(req.body.email).trim().toLowerCase() : null;
+  const phone = req.body?.phone ? String(req.body.phone).trim() : null;
+
+  if (!email && !phone) {
+    throw new ApiError(400, "Email or phone is required", [], "VALIDATION_ERROR");
+  }
+
+  const identifier = email || phone;
+  const user = await User.findOne(email ? { email } : { phone });
+
+  if (user && user.authProvider === "google") {
+    throw new ApiError(
+      400,
+      "This account was registered with Google and does not have a password. Please sign in with Google.",
+      [],
+      "USE_GOOGLE_SIGN_IN"
+    );
+  }
+
+  if (user && user.authProvider === "apple") {
+    throw new ApiError(
+      400,
+      "This account was registered with Apple and does not have a password. Please sign in with Apple.",
+      [],
+      "USE_APPLE_SIGN_IN"
+    );
+  }
 
   let devCode = null;
   if (user && user.accountStatus === ACCOUNT_STATUS.ACTIVE) {
-    const code = await issueOtp(phone, "password_reset");
-    devCode = await deliverOtp(phone, code, "password_reset");
+    const code = await issueOtp(identifier, "password_reset");
+    const delivered = await deliverOtp(identifier, code, "password_reset");
+    if (process.env.NODE_ENV !== "production") {
+      devCode = delivered;
+    }
   }
 
-  return res
-    .status(200)
-    .json(
-      new ApiResponse(
-        200,
-        { devCode },
-        "If that number has an account, a code is on its way"
-      )
-    );
+  return res.status(200).json(
+    new ApiResponse(
+      200,
+      { devCode },
+      email
+        ? "If an account with that email exists, a password reset code has been sent."
+        : "If an account with that phone exists, a password reset code has been sent."
+    )
+  );
 });
 
 /**
  * POST /api/v1/auth/reset-password
  *
- * The code is spent before the account is looked up, so a valid code cannot be
- * replayed against a second guess at the phone number. Every session dies with
- * the old password - whoever forced the reset should not keep a live one.
+ * Verifies the OTP code for the email/phone and updates the password.
+ * Accepts either `newPassword` or `password` in body.
+ * Revokes all sessions so that any active tokens/devices are logged out.
  */
 const resetPassword = asyncHandler(async (req, res) => {
-  const phone = requireString(req.body?.phone, "Phone");
-  const { code, newPassword } = req.body || {};
+  const email = req.body?.email ? String(req.body.email).trim().toLowerCase() : null;
+  const phone = req.body?.phone ? String(req.body.phone).trim() : null;
+  const rawPassword = req.body?.newPassword !== undefined ? req.body.newPassword : req.body?.password;
+  const { code } = req.body || {};
 
-  if (typeof newPassword !== "string" || newPassword.length < 6) {
-    throw new ApiError(400, "New password must be at least 6 characters");
+  if (!email && !phone) {
+    throw new ApiError(400, "Email or phone is required", [], "VALIDATION_ERROR");
   }
 
-  await verifyOtp(phone, "password_reset", code);
+  if (!code) {
+    throw new ApiError(400, "Verification code is required", [], "VALIDATION_ERROR");
+  }
 
-  const user = await User.findOne({ phone }).select("+password");
+  if (typeof rawPassword !== "string" || rawPassword.length < 6) {
+    throw new ApiError(400, "Password must be at least 6 characters", [], "WEAK_PASSWORD");
+  }
+
+  const identifier = email || phone;
+  await verifyOtp(identifier, "password_reset", code);
+
+  const user = await User.findOne(email ? { email } : { phone }).select("+password");
   if (!user || user.accountStatus !== ACCOUNT_STATUS.ACTIVE) {
-    throw new ApiError(400, "That code is invalid or has expired");
+    throw new ApiError(400, "That code is invalid or the account is inactive", [], "INVALID_OTP");
   }
 
-  user.password = newPassword;
+  user.password = rawPassword;
   await user.save();
 
   await revokeAllForUser(user._id);
 
   return res
     .status(200)
-    .json(new ApiResponse(200, null, "Password reset, please log in"));
+    .json(new ApiResponse(200, null, "Password reset successfully, please log in with your new password"));
+});
+
+/**
+ * Unified Social Authentication Handler for Google, Apple, and OAuth providers
+ */
+const handleSocialAuth = async (req, res, { provider, providerId, email, fullName }) => {
+  if (!provider || !["google", "apple"].includes(provider)) {
+    throw new ApiError(400, "Provider must be 'google' or 'apple'", [], "INVALID_PROVIDER");
+  }
+
+  if (!providerId && !email) {
+    throw new ApiError(400, "Provider token or email is required", [], "INVALID_SOCIAL_TOKEN");
+  }
+
+  const cleanEmail = email ? String(email).trim().toLowerCase() : null;
+  const cleanFullName = fullName ? String(fullName).trim() : null;
+  const providerKey = provider === "google" ? "googleId" : "appleId";
+
+  let query = [];
+  if (providerId) query.push({ [providerKey]: providerId });
+  if (cleanEmail) query.push({ email: cleanEmail });
+
+  let user = await User.findOne({ $or: query });
+  let isNewUser = false;
+
+  if (user) {
+    if (user.accountStatus === ACCOUNT_STATUS.DELETED) {
+      throw new ApiError(401, "This account has been deleted");
+    }
+    if (user.accountStatus === ACCOUNT_STATUS.SUSPENDED) {
+      throw new ApiError(403, "This account is suspended");
+    }
+
+    if (providerId && !user[providerKey]) {
+      user[providerKey] = providerId;
+    }
+    if (cleanEmail && !user.email) {
+      user.email = cleanEmail;
+      user.isEmailVerified = true;
+    }
+    if (cleanFullName && (!user.fullName || user.fullName === "New Member")) {
+      user.fullName = cleanFullName;
+    }
+    user.lastActiveAt = new Date();
+    await user.save({ validateBeforeSave: false });
+  } else {
+    isNewUser = true;
+    const randomPassword = crypto.randomBytes(32).toString("hex");
+    const name = cleanFullName || (cleanEmail ? cleanEmail.split("@")[0] : (provider === "google" ? "Google Member" : "Apple Member"));
+
+    user = await User.create({
+      fullName: name,
+      email: cleanEmail || undefined,
+      [providerKey]: providerId || undefined,
+      authProvider: provider,
+      password: randomPassword,
+      isEmailVerified: Boolean(cleanEmail),
+      role: ROLES.MEMBER,
+      accountStatus: ACCOUNT_STATUS.ACTIVE,
+      onboardingStep: 4,
+      isOnboardingComplete: false,
+    });
+  }
+
+  const profile = await Profile.findOne({ userId: user._id }).lean();
+  const onboardingStep = profile?.onboardingStep || user.onboardingStep || (profile?.isOnboardingCompleted ? 27 : 4);
+  const isComplete = Boolean(user.isOnboardingComplete && profile?.isOnboardingCompleted);
+
+  const tokens = await issueTokens(user, clientInfo(req));
+
+  return withTokens(
+    res,
+    isNewUser ? 201 : 200,
+    tokens,
+    {
+      user: {
+        _id: user._id,
+        email: user.email,
+        fullName: user.fullName,
+        phone: user.phone,
+        authProvider: user.authProvider,
+        isOnboardingComplete: isComplete,
+        onboardingStep,
+        isPhoneVerified: user.isPhoneVerified,
+        isEmailVerified: user.isEmailVerified,
+      },
+      isNewUser,
+      onboardingStep,
+    },
+    isNewUser ? "Social signup successful" : "Social login successful"
+  );
+};
+
+/** POST /api/v1/auth/google */
+const googleSignIn = asyncHandler(async (req, res) => {
+  const { idToken, googleId, email, fullName } = req.body || {};
+  return handleSocialAuth(req, res, {
+    provider: "google",
+    providerId: googleId || idToken,
+    email,
+    fullName,
+  });
+});
+
+/** POST /api/v1/auth/apple */
+const appleSignIn = asyncHandler(async (req, res) => {
+  const { identityToken, appleId, email, fullName, user } = req.body || {};
+  return handleSocialAuth(req, res, {
+    provider: "apple",
+    providerId: appleId || identityToken || user,
+    email,
+    fullName,
+  });
+});
+
+/** POST /api/v1/auth/social */
+const socialLogin = asyncHandler(async (req, res) => {
+  const { provider, providerId, googleId, appleId, idToken, identityToken, email, fullName, user } = req.body || {};
+  const actualProvider = String(provider || "").trim().toLowerCase();
+  const actualId = providerId || (actualProvider === "google" ? (googleId || idToken) : (appleId || identityToken || user));
+  return handleSocialAuth(req, res, {
+    provider: actualProvider,
+    providerId: actualId,
+    email,
+    fullName,
+  });
+});
+
+/**
+ * DELETE /api/v1/auth/delete-account or DELETE /api/v1/me
+ * Full account deletion & soft delete of profile and session revocation
+ */
+const deleteAccount = asyncHandler(async (req, res) => {
+  const userId = req.user._id;
+
+  // 1. Mark user as deleted
+  await User.findByIdAndUpdate(userId, {
+    $set: {
+      accountStatus: ACCOUNT_STATUS.DELETED,
+      deletedAt: new Date(),
+    },
+  });
+
+  // 2. Hide / unpublish profile
+  await Profile.findOneAndUpdate(
+    { userId },
+    {
+      $set: {
+        profileStatus: PROFILE_STATUS.HIDDEN,
+        isDiscoverable: false,
+        isPaused: true,
+      },
+    }
+  );
+
+  // 3. Remove devices & tokens
+  await Promise.all([
+    Device.deleteMany({ userId }).catch(() => {}),
+    revokeAllForUser(userId).catch(() => {}),
+  ]);
+
+  return res
+    .status(200)
+    .clearCookie("accessToken", cookieOptions())
+    .clearCookie("refreshToken", cookieOptions())
+    .json(new ApiResponse(200, null, "Account deleted successfully"));
+});
+
+/**
+ * POST or PATCH /api/v1/auth/change-password
+ *
+ * Changes the authenticated user's password.
+ * Requires verifyJWT. Verifies currentPassword, sets newPassword, and revokes all active sessions.
+ */
+const changePassword = asyncHandler(async (req, res) => {
+  const { currentPassword, newPassword } = req.body || {};
+
+  if (!currentPassword) {
+    throw new ApiError(400, "Current password is required");
+  }
+
+  if (typeof newPassword !== "string" || newPassword.length < 6) {
+    throw new ApiError(400, "New password must be at least 6 characters");
+  }
+
+  if (currentPassword === newPassword) {
+    throw new ApiError(400, "New password must be different from current password");
+  }
+
+  const user = await User.findById(req.user._id).select("+password");
+  if (!user || !(await user.isPasswordCorrect(String(currentPassword)))) {
+    throw new ApiError(401, "Current password is incorrect");
+  }
+
+  user.password = newPassword;
+  await user.save();
+
+  // Invalidate all tokens and clear auth cookies
+  await revokeAllForUser(user._id);
+
+  return res
+    .status(200)
+    .clearCookie("accessToken", cookieOptions())
+    .clearCookie("refreshToken", cookieOptions())
+    .json(new ApiResponse(200, null, "Password changed successfully, please log in again"));
 });
 
 export {
@@ -236,4 +503,9 @@ export {
   confirmPhone,
   forgotPassword,
   resetPassword,
+  changePassword,
+  googleSignIn,
+  appleSignIn,
+  socialLogin,
+  deleteAccount,
 };

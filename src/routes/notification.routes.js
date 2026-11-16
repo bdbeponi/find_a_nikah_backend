@@ -16,9 +16,9 @@ router.route("/").get(listNotifications);
 
 // Both named routes go before /:id
 router.route("/unread-count").get(getUnreadCount);
-router.route("/read-all").patch(markAllRead);
+router.route("/read-all").post(markAllRead).patch(markAllRead);
 
 router.route("/:id").delete(removeNotification);
-router.route("/:id/read").patch(markOneRead);
+router.route("/:id/read").post(markOneRead).patch(markOneRead);
 
 export default router;

@@ -19,6 +19,7 @@ const conversationSchema = new Schema(
     lastMessageAt: { type: Date, default: Date.now },
     lastMessagePreview: { type: String, maxlength: 200 },
     lastMessageSender: { type: Schema.Types.ObjectId, ref: "User" },
+    lastMessageType: { type: String, default: "text" },
 
     /**
      * Archiving is per person, which is why this is a list rather than a flag.
@@ -26,6 +27,13 @@ const conversationSchema = new Schema(
      * side's, and the messages themselves are never deleted.
      */
     archivedBy: [{ type: Schema.Types.ObjectId, ref: "User" }],
+
+    mutedBy: [
+      {
+        userId: { type: Schema.Types.ObjectId, ref: "User", required: true },
+        until: { type: Date, default: null },
+      },
+    ],
 
     // Unread counts, keyed by user id. A Map rather than two named fields so
     // the shape does not assume which participant is which.

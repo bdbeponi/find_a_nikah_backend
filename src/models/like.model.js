@@ -18,9 +18,20 @@ const likeSchema = new Schema(
       enum: LIKE_STATUSES,
       default: "pending",
     },
+    isComplement: {
+      type: Boolean,
+      default: false,
+    },
+    complementText: {
+      type: String,
+      trim: true,
+      maxlength: 1000,
+    },
   },
   { timestamps: true }
 );
+
+likeSchema.index({ toUserId: 1, isComplement: 1, createdAt: -1 });
 
 /**
  * One like per direction, enforced by the database.

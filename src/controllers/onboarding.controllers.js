@@ -136,7 +136,8 @@ export const sendEmailOtp = asyncHandler(async (req, res) => {
   }
 
   const code = await issueOtp(targetEmail, "email_verification");
-  const devCode = await deliverOtp(targetEmail, code, "email_verification");
+  const delivered = await deliverOtp(targetEmail, code, "email_verification");
+  const devCode = process.env.NODE_ENV === "production" ? null : delivered;
 
   return res.status(200).json(
     new ApiResponse(200, { devCode }, "Verification code sent to your email")
@@ -386,6 +387,40 @@ export const saveOnboardingStep = asyncHandler(async (req, res) => {
 
       const languages = parseLanguages(payload.languages);
 
+      const ensureArray = (value) => {
+        if (!value) return [];
+        if (Array.isArray(value)) return value.flat();
+        return [value];
+      };
+
+      // intent
+      const intent = payload.intent;
+      if (!intent || !ONBOARDING_INTENTS.includes(intent)) {
+        throw new ApiError(400, `Intent must be one of: ${ONBOARDING_INTENTS.join(", ")}`);
+      }
+
+      // referralSource
+      const referralSource = payload.referralSource;
+      if (!referralSource || !REFERRAL_SOURCES.includes(referralSource)) {
+        throw new ApiError(400, `Referral source must be one of: ${REFERRAL_SOURCES.join(", ")}`);
+      }
+
+      const nationality = ensureArray(payload.nationality);
+      const grewUpIn = ensureArray(payload.grewUpIn);
+      const ethnicity = ensureArray(payload.ethnicity);
+
+      // heightCm
+      const h = parseHeightCm(payload.heightCm);
+      if (h === null) {
+        throw new ApiError(400, "Height is required (e.g. 145cm or 160)");
+      }
+      if (h < HEIGHT_CM_MIN || h > HEIGHT_CM_MAX) {
+        throw new ApiError(
+          400,
+          `Height must be between ${HEIGHT_CM_MIN} cm and ${HEIGHT_CM_MAX} cm (received ${h} cm)`
+        );
+      }
+
       // Save to User
       user.fullName = fullName;
       user.gender = gender;
@@ -402,6 +437,12 @@ export const saveOnboardingStep = asyncHandler(async (req, res) => {
         languages,
         motherTongue: languages[0],
         onboardingStep: Math.max(profile?.onboardingStep || 1, nextStep),
+        intent,
+        referralSource,
+        nationality,
+        grewUpIn,
+        ethnicity,
+        heightCm: h,
       };
       if (faith) {
         updateSet.faith = faith;
@@ -417,50 +458,12 @@ export const saveOnboardingStep = asyncHandler(async (req, res) => {
         { upsert: true, new: true, runValidators: true, setDefaultsOnInsert: true }
       );
 
-      // intent
-      const intent = payload.intent;
-      if (!intent || !ONBOARDING_INTENTS.includes(intent)) {
-        throw new ApiError(400, `Intent must be one of: ${ONBOARDING_INTENTS.join(", ")}`);
-      }
       profileUpdates.intent = intent;
-
-
-      // referralSource--
-      const referralSource = payload.referralSource;
-      if (!referralSource || !REFERRAL_SOURCES.includes(referralSource)) {
-        throw new ApiError(400, `Referral source must be one of: ${REFERRAL_SOURCES.join(", ")}`);
-      }
       profileUpdates.referralSource = referralSource;
-
-
-
-      const ensureArray = (value) => {
-        if (!value) return [];
-        if (Array.isArray(value)) return value.flat();
-        return [value];
-      };
-
-
-
-      profileUpdates.nationality = ensureArray(payload.nationality);
-      profileUpdates.grewUpIn = ensureArray(payload.grewUpIn);
-      profileUpdates.ethnicity = ensureArray(payload.ethnicity);
-
-      // heighthCm
-      const h = parseHeightCm(payload.heightCm);
-      if (h === null) {
-        throw new ApiError(400, "Height is required (e.g. 145cm or 160)");
-      }
-      if (h < HEIGHT_CM_MIN || h > HEIGHT_CM_MAX) {
-        throw new ApiError(
-          400,
-          `Height must be between ${HEIGHT_CM_MIN} cm and ${HEIGHT_CM_MAX} cm (received ${h} cm)`
-        );
-      }
+      profileUpdates.nationality = nationality;
+      profileUpdates.grewUpIn = grewUpIn;
+      profileUpdates.ethnicity = ethnicity;
       profileUpdates.heightCm = h;
-
-
-
 
       break;
     }
@@ -495,6 +498,9 @@ export const saveOnboardingStep = asyncHandler(async (req, res) => {
       }
       if (payload.marriageTimeline) {
         profileUpdates["marriageIntentions.marriageTimeline"] = payload.marriageTimeline;
+      }
+      if (payload.involveFamily) {
+        profileUpdates["marriageIntentions.involveFamily"] = String(payload.involveFamily).trim();
       }
 
 
@@ -628,15 +634,16 @@ export const saveOnboardingStep = asyncHandler(async (req, res) => {
       // Generate and return code in response (demo mode)
       const phone = requireString(payload.phone, "Phone");
       const code = await issueOtp(phone, "phone_verification");
-      const devCode = await deliverOtp(phone, code, "phone_verification");
+      const delivered = await deliverOtp(phone, code, "phone_verification");
+      const devCode = process.env.NODE_ENV === "production" ? null : delivered;
       user.phone = phone;
       await user.save({ validateBeforeSave: false });
       return res.status(200).json(
         new ApiResponse(
           200,
           {
-            devCode: devCode || code,
-            code,
+            devCode,
+            code: process.env.NODE_ENV === "production" ? undefined : code,
             phone,
             currentStep: 9,
             nextStep: 10,
@@ -663,11 +670,17 @@ export const saveOnboardingStep = asyncHandler(async (req, res) => {
       if (payload.country) {
         profileUpdates.country = payload.country;
       }
+      if (payload.city) {
+        profileUpdates.city = payload.city;
+      }
 
-      const rawLat = payload.latitude;
-
-      const rawLng = payload.longi;
-
+      const rawLat = payload.latitude !== undefined ? payload.latitude : payload.lat;
+      const rawLng =
+        payload.longitude !== undefined
+          ? payload.longitude
+          : payload.lng !== undefined
+          ? payload.lng
+          : payload.longi;
       const rawDist = payload.distance;
 
       if (rawLat !== undefined && rawLng !== undefined) {
@@ -807,6 +820,10 @@ export const deleteOnboardingImage = asyncHandler(async (req, res) => {
     throw new ApiError(400, "No images found in your profile to delete");
   }
 
+  if ((profile.isOnboardingCompleted || profile.profileStatus === "published") && images.length <= 3) {
+    throw new ApiError(400, "Published profiles must keep at least 3 photos", [], "MINIMUM_PHOTOS_REQUIRED");
+  }
+
   let indexToDelete = -1;
 
   if (targetIndex !== null && Number.isInteger(targetIndex) && targetIndex >= 0 && targetIndex < images.length) {
@@ -859,7 +876,8 @@ export const deleteOnboardingImage = asyncHandler(async (req, res) => {
 export const sendPhoneOtp = asyncHandler(async (req, res) => {
   const phone = requireString(req.body?.phone || req.user?.phone, "Phone");
   const code = await issueOtp(phone, "phone_verification");
-  const devCode = await deliverOtp(phone, code, "phone_verification");
+  const delivered = await deliverOtp(phone, code, "phone_verification");
+  const devCode = process.env.NODE_ENV === "production" ? null : delivered;
 
   if (req.user) {
     req.user.phone = phone;
@@ -870,11 +888,11 @@ export const sendPhoneOtp = asyncHandler(async (req, res) => {
     new ApiResponse(
       200,
       {
-        devCode: devCode || code,
-        code, // demo mode code returned in response
+        devCode,
+        code: process.env.NODE_ENV === "production" ? undefined : code,
         phone,
       },
-      "WhatsApp verification code sent (demo mode)"
+      "WhatsApp verification code sent"
     )
   );
 });

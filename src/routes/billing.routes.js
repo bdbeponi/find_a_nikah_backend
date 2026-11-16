@@ -9,6 +9,8 @@ import {
   cancelMySubscription,
   getMyPayments,
   confirmPaymentDev,
+  verifyPurchase,
+  restorePurchases,
 } from "../controllers/billing.controllers.js";
 
 /**
@@ -33,6 +35,11 @@ paymentRouter.route("/me").get(verifyJWT, getMyPayments);
 paymentRouter.route("/:id/confirm").post(verifyJWT, confirmPaymentDev);
 
 export const subscriptionRouter = Router();
+// Catalog alias available without auth or with auth
+subscriptionRouter.route("/plans").get(listPlans);
+
 subscriptionRouter.use(verifyJWT);
 subscriptionRouter.route("/me").get(getMySubscription);
 subscriptionRouter.route("/me/cancel").post(cancelMySubscription);
+subscriptionRouter.route("/verify-purchase").post(verifyPurchase);
+subscriptionRouter.route("/restore").post(restorePurchases);

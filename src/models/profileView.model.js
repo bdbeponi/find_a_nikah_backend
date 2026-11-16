@@ -18,6 +18,11 @@ const profileViewSchema = new Schema(
     },
     viewedAt: { type: Date, default: Date.now },
     viewCount: { type: Number, default: 1 },
+    source: {
+      type: String,
+      enum: ["deck", "feed", "explore", "search"],
+      default: "deck",
+    },
   },
   { timestamps: true }
 );

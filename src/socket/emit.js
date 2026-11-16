@@ -28,4 +28,16 @@ export const emitToUsers = (userIds, event, payload) => {
   for (const id of userIds) emitToUser(id, event, payload);
 };
 
+export const emitToRoom = (room, event, payload) => {
+  io?.to(String(room)).emit(event, payload);
+};
+
+export const getIo = () => io;
+
 export const isRealtimeUp = () => Boolean(io);
+
+export const isUserOnline = (userId) => {
+  if (!io) return false;
+  const room = io.sockets?.adapter?.rooms?.get(String(userId));
+  return Boolean(room && room.size > 0);
+};

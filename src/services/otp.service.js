@@ -70,7 +70,7 @@ export const verifyOtp = async (rawIdentifier, purpose, rawCode) => {
     .select("+codeHash");
 
   if (!record || !record.isUsable()) {
-    throw new ApiError(400, "That code is invalid or has expired");
+    throw new ApiError(400, "That code is invalid or has expired", [], "INVALID_OTP");
   }
 
   if (record.codeHash !== hashCode(code)) {
@@ -79,7 +79,7 @@ export const verifyOtp = async (rawIdentifier, purpose, rawCode) => {
     // stays open and only the counter moves.
     if (record.attempts >= OTP_MAX_ATTEMPTS) record.consumedAt = new Date();
     await record.save({ validateBeforeSave: false });
-    throw new ApiError(400, "That code is invalid or has expired");
+    throw new ApiError(400, "That code is invalid or has expired", [], "INVALID_OTP");
   }
 
   record.consumedAt = new Date();
@@ -133,6 +133,9 @@ export const deliverOtp = async (identifier, code, purpose) => {
   console.log(`📨 OTP for ${identifier} (${purpose}): ${code}`);
 
   if (String(identifier).includes("@")) {
+    // Email identifier -> SMTP / Gmail delivery
+    await sendOtpEmail(identifier, code, purpose);
+  } else {
     // Phone identifier -> WhatsApp delivery
     await sendWhatsAppOtp(identifier, code, purpose);
   }

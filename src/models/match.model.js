@@ -19,6 +19,8 @@ const matchSchema = new Schema(
     users: [{ type: Schema.Types.ObjectId, ref: "User", required: true }],
 
     status: { type: String, enum: MATCH_STATUSES, default: "active" },
+    type: { type: String, enum: ["marriage", "friend"], default: "marriage" },
+    matchType: { type: String, enum: ["marriage", "friend"], default: "marriage" },
     matchedAt: { type: Date, default: Date.now },
 
     // Who pressed unmatch, so the other side can be told it was not them
@@ -32,6 +34,8 @@ const matchSchema = new Schema(
 
 matchSchema.index({ userA: 1, userB: 1 }, { unique: true });
 matchSchema.index({ users: 1, status: 1, matchedAt: -1 });
+matchSchema.index({ userA: 1, status: 1, matchedAt: -1 });
+matchSchema.index({ userB: 1, status: 1, matchedAt: -1 });
 
 /**
  * The canonical (userA, userB, users) for a pair, in the order this schema
@@ -39,7 +43,9 @@ matchSchema.index({ users: 1, status: 1, matchedAt: -1 });
  * same way - two sort implementations would eventually disagree.
  */
 export const orderPair = (one, two) => {
-  const [userA, userB] = [String(one), String(two)].sort();
+  const [userAStr, userBStr] = [String(one), String(two)].sort();
+  const userA = new mongoose.Types.ObjectId(userAStr);
+  const userB = new mongoose.Types.ObjectId(userBStr);
   return { userA, userB, users: [userA, userB] };
 };
 

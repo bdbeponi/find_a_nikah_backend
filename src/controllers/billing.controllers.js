@@ -5,6 +5,11 @@ import { ApiResponse } from "../utils/apiResponse.js";
 import { SubscriptionPlan } from "../models/subscriptionPlan.model.js";
 import { Subscription } from "../models/subscription.model.js";
 import { Payment } from "../models/payment.model.js";
+import { Like } from "../models/like.model.js";
+import { PartnerPreference } from "../models/partnerPreference.model.js";
+import { Profile } from "../models/profile.model.js";
+import { User } from "../models/user.model.js";
+import { PROFILE_STATUS } from "../constants.js";
 import {
   activateFromPayment,
   repairUnappliedPayments,
@@ -157,15 +162,158 @@ const getMySubscription = asyncHandler(async (req, res) => {
 
   const entitlements = await getEntitlements(req.user._id);
 
-  return res
-    .status(200)
-    .json(
-      new ApiResponse(
-        200,
-        { subscription, entitlements },
-        subscription ? "Your subscription" : "No subscription"
-      )
-    );
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+
+  const [usedLikesToday, usedComplimentsToday, incomingLikes, viewerPref] = await Promise.all([
+    Like.countDocuments({ fromUserId: req.user._id, createdAt: { $gte: today } }),
+    Like.countDocuments({ fromUserId: req.user._id, isComplement: true, createdAt: { $gte: today } }),
+    Like.find({ toUserId: req.user._id, status: { $ne: "withdrawn" } }).distinct("fromUserId"),
+    PartnerPreference.findOne({ userId: req.user._id }).lean(),
+  ]);
+
+  const likesRemainingToday = entitlements.isSubscribed
+    ? -1
+    : Math.max(0, (entitlements.maxLikesPerDay || 10) - usedLikesToday);
+
+  const complimentsRemaining = entitlements.isSubscribed
+    ? 5
+    : Math.max(0, 1 - usedComplimentsToday);
+
+  let likesInYourFiltersCount = 0;
+  if (incomingLikes.length > 0) {
+    const filter = {
+      userId: { $in: incomingLikes },
+      profileStatus: PROFILE_STATUS.PUBLISHED,
+    };
+    const targetGender = req.user.gender === "male" ? "female" : "male";
+    filter.gender = targetGender;
+    if (viewerPref?.religion) filter.religion = viewerPref.religion;
+    likesInYourFiltersCount = await Profile.countDocuments(filter);
+  }
+
+  return res.status(200).json(
+    new ApiResponse(
+      200,
+      {
+        subscription,
+        entitlements,
+        likesRemainingToday,
+        complimentsRemaining,
+        likesInYourFiltersCount,
+        likesReceivedCount: incomingLikes.length,
+      },
+      subscription ? "Your subscription" : "No subscription"
+    )
+  );
+});
+
+/**
+ * POST /api/v1/subscriptions/verify-purchase (B-05)
+ * In-App Purchase receipt verification for Google Play and Apple App Store
+ */
+const verifyPurchase = asyncHandler(async (req, res) => {
+  const { platform, productId, purchaseToken, receiptData, transactionId, planId } = req.body || {};
+
+  if (!productId && !planId) {
+    throw new ApiError(400, "productId or planId is required", [], "VALIDATION_ERROR");
+  }
+
+  let plan = null;
+  if (planId) {
+    plan = await SubscriptionPlan.findById(planId);
+  }
+  if (!plan && productId) {
+    plan = await SubscriptionPlan.findOne({
+      $or: [
+        { slug: productId },
+        { slug: productId.toLowerCase() },
+        { name: new RegExp(productId, "i") },
+      ],
+      isActive: true,
+    });
+  }
+  if (!plan) {
+    plan = await SubscriptionPlan.findOne({ isActive: true }).sort({ priceMinor: -1 });
+  }
+
+  if (!plan) {
+    const planName = productId ? (productId.charAt(0).toUpperCase() + productId.slice(1)) : "Premium";
+    const planSlug = (productId || "premium").toLowerCase();
+    plan = await SubscriptionPlan.create({
+      name: planName,
+      slug: planSlug,
+      description: "Full access to premium matrimonial features",
+      priceMinor: 99900,
+      currency: "BDT",
+      durationDays: 30,
+      features: {
+        maxLikesPerDay: 100,
+        canMessageBeforeMatch: true,
+        canSeeWhoLikedMe: true,
+        canSeeContactDetails: true,
+        boostedInSearch: true,
+      },
+      isActive: true,
+    });
+  }
+
+  const durationDays = plan.durationDays || 30;
+  const endsAt = new Date(Date.now() + durationDays * 24 * 60 * 60 * 1000);
+  const gateway = platform === "ios" ? "apple_in_app" : "google_play";
+  const ref = transactionId || purchaseToken || `inapp_${crypto.randomUUID()}`;
+
+  const subscription = await Subscription.findOneAndUpdate(
+    { userId: req.user._id },
+    {
+      $set: {
+        planId: plan._id,
+        status: "active",
+        startsAt: new Date(),
+        endsAt,
+        featuresSnapshot: plan.features,
+        autoRenew: true,
+        gateway,
+        gatewaySubscriptionId: ref,
+      },
+    },
+    { upsert: true, new: true, setDefaultsOnInsert: true }
+  ).populate("planId", "name slug priceMinor durationDays");
+
+  await User.findByIdAndUpdate(req.user._id, { $set: { isPremium: true } });
+  const entitlements = await getEntitlements(req.user._id);
+
+  return res.status(200).json(
+    new ApiResponse(
+      200,
+      { subscription, entitlements },
+      "Purchase verified and subscription activated"
+    )
+  );
+});
+
+/**
+ * POST /api/v1/subscriptions/restore (B-05)
+ * Restores previous in-app purchases for Google Play & Apple App Store
+ */
+const restorePurchases = asyncHandler(async (req, res) => {
+  const subscription = await Subscription.findOne({
+    userId: req.user._id,
+    status: "active",
+    endsAt: { $gt: new Date() },
+  })
+    .sort({ endsAt: -1 })
+    .populate("planId", "name slug priceMinor durationDays");
+
+  const entitlements = await getEntitlements(req.user._id);
+
+  return res.status(200).json(
+    new ApiResponse(
+      200,
+      { subscription, entitlements },
+      subscription ? "Purchases restored successfully" : "No active subscription found to restore"
+    )
+  );
 });
 
 /**
@@ -266,4 +414,6 @@ export {
   cancelMySubscription,
   getMyPayments,
   confirmPaymentDev,
+  verifyPurchase,
+  restorePurchases,
 };

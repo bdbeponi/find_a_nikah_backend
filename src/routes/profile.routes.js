@@ -33,7 +33,9 @@ const router = Router();
 // router so a route added below cannot forget it.
 router.use(verifyJWT);
 
-router.route("/me").get(getMyProfile).put(upsertMyProfile);
+router.route("/me").get(getMyProfile).patch(upsertMyProfile);
+router.route("/user-profile").get(getMyProfile)
+router.route("/logged-user").get(getMyProfile)
 router.route("/me/discoverable").patch(setDiscoverable);
 
 router.route("/me/education").get(listEducation).post(addEducation);

@@ -33,6 +33,7 @@
     "express": "^5.1.0",
     "express-rate-limit": "^8.1.0",
     "face-api.js": "^0.22.2",
+    "firebase-admin": "^14.5.1",
     "ioredis": "^6.0.0",
     "jsonwebtoken": "^9.0.2",
     "mongoose": "^8.15.1",

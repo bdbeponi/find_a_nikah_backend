@@ -1,3 +1,4 @@
+import mongoose from "mongoose";
 import { asyncHandler } from "../utils/asyncHandler.js";
 import { ApiError } from "../utils/apiError.js";
 import { ApiResponse } from "../utils/apiResponse.js";
@@ -8,6 +9,7 @@ import { Profession } from "../models/profession.model.js";
 import { Family } from "../models/family.model.js";
 import { PartnerPreference } from "../models/partnerPreference.model.js";
 import { ProfilePhoto } from "../models/profilePhoto.model.js";
+import { ProfileVerification } from "../models/profileVerification.model.js";
 import { ProfileView } from "../models/profileView.model.js";
 import { Like } from "../models/like.model.js";
 import { Pass } from "../models/pass.model.js";
@@ -21,6 +23,7 @@ import {
 } from "../services/search.service.js";
 import { buildPaginationMeta, getPagination } from "../utils/pagination.js";
 import { ACCOUNT_STATUS, PROFILE_STATUS, VISIBILITY } from "../constants.js";
+import { parseCoords, calculateDistanceKm, calculateAge } from "../utils/geo.js";
 
 /**
  * Which of somebody's photos this viewer is allowed to see.
@@ -82,20 +85,25 @@ export const buildPublicProfile = ({
 };
 
 /** The card shape for a list. One query for the photos, not one per row. */
-const toCards = async (profiles) => {
+export const toCards = async (profiles) => {
   if (!profiles.length) return [];
 
   const userIds = profiles.map((profile) => profile.userId);
 
-  const [users, photos] = await Promise.all([
+  const [users, photos, approvedVerifications] = await Promise.all([
     User.find({ _id: { $in: userIds } })
-      .select("fullName isVerified lastActiveAt")
+      .select("fullName isVerified lastActiveAt gender isAgeVerified isIdVerified")
       .lean(),
     ProfilePhoto.find({ userId: { $in: userIds }, isApproved: true, isPrimary: true })
       .select("userId url visibility")
       .lean(),
+    ProfileVerification.find({
+      userId: { $in: userIds },
+      status: "approved",
+    }).distinct("userId"),
   ]);
 
+  const approvedIdSet = new Set(approvedVerifications.map(String));
   const userById = new Map(users.map((user) => [String(user._id), user]));
   const photoByUser = new Map(photos.map((photo) => [String(photo.userId), photo]));
 
@@ -104,24 +112,37 @@ const toCards = async (profiles) => {
     const user = userById.get(key);
     const photo = photoByUser.get(key);
 
+    const primaryPhoto =
+      photo?.visibility === VISIBILITY.PUBLIC
+        ? photo.url
+        : Array.isArray(profile.images) && profile.images.length > 0
+          ? profile.images[0]
+          : null;
+
     return {
       userId: profile.userId,
-      fullName: user?.fullName,
+      profileId: profile._id,
+      fullName: user?.fullName || "Member",
       isVerified: user?.isVerified ?? false,
-      lastActiveAt: user?.lastActiveAt,
-      // A matches-only primary photo is not shown on a search card: the card is
-      // seen by strangers by definition.
-      photoUrl: photo?.visibility === VISIBILITY.PUBLIC ? photo.url : null,
+      isIdVerified: Boolean(user?.isIdVerified || approvedIdSet.has(key)),
+      isAgeVerified: Boolean(user?.isAgeVerified || approvedIdSet.has(key)),
+      lastActiveAt: user?.lastActiveAt || null,
+      gender: profile.gender || user?.gender,
+      photoUrl: primaryPhoto,
+      images: Array.isArray(profile.images) ? profile.images : [],
+      age: calculateAge(profile.dateOfBirth),
       dateOfBirth: profile.dateOfBirth,
       heightCm: profile.heightCm,
       maritalStatus: profile.maritalStatus,
+      professionTitle: profile.professionTitle || null,
+      educationLevel: profile.educationLevel || null,
       religion: profile.religion,
-      faith: profile.faith || profile.sect,
-      sect: profile.faith || profile.sect,
-      city: profile.city,
-      country: profile.country,
+      faith: profile.faith || profile.sect || [],
+      sect: profile.faith || profile.sect || [],
+      city: profile.city || null,
+      country: profile.country || "Bangladesh",
       completeness: profile.completeness,
-      publishedAt: profile.publishedAt,
+      publishedAt: profile.publishedAt || profile.createdAt,
     };
   });
 };
@@ -232,50 +253,109 @@ const getRecommendations = asyncHandler(async (req, res) => {
 const getPublicProfile = asyncHandler(async (req, res) => {
   const { userId } = req.params;
   const viewerId = req.user._id;
-  const isOwner = String(userId) === String(viewerId);
 
-  if (!isOwner && (await hiddenFrom(viewerId)).includes(String(userId))) {
-    throw new ApiError(404, "Profile not found");
-  }
-
-  const [user, profile] = await Promise.all([
-    User.findById(userId).select("fullName phone email isVerified lastActiveAt accountStatus"),
+  let [user, profile] = await Promise.all([
+    User.findById(userId).select("fullName phone email gender isVerified lastActiveAt accountStatus"),
     Profile.findOne({ userId }),
   ]);
+
+  // Support frontend passing profile._id as well as user._id
+  if (!user && !profile) {
+    profile = await Profile.findById(userId);
+    if (profile) {
+      user = await User.findById(profile.userId).select("fullName phone email gender isVerified lastActiveAt accountStatus");
+    }
+  }
+
+  const targetUserId = user?._id || profile?.userId;
+  const isOwner = String(targetUserId) === String(viewerId);
+
+  const isBlocked = !isOwner && targetUserId && (await hiddenFrom(viewerId)).includes(String(targetUserId));
+  if (isBlocked) {
+    if (req.query.allowLocked === "true") {
+      return res.status(200).json(
+        new ApiResponse(
+          200,
+          {
+            userId: String(targetUserId),
+            fullName: "Member",
+            gender: user?.gender || "unknown",
+            age: null,
+            country: profile?.country || "Bangladesh",
+            city: null,
+            isVerified: false,
+            primaryPhoto: null,
+            photos: [],
+            images: [],
+            access: {
+              level: "locked",
+              reason: "BLOCKED",
+              unlockable: false,
+              lockedSections: [
+                "photos",
+                "aboutMe",
+                "marriageIntentions",
+                "partnerPreference",
+                "aboutYou",
+                "lifestyle",
+                "family",
+                "education",
+                "profession",
+              ],
+            },
+            hasLiked: false,
+            matchId: null,
+          },
+          "Profile locked"
+        )
+      );
+    }
+
+    const { Block } = await import("../models/block.model.js");
+    const callerBlocked = await Block.exists({ blockerId: viewerId, blockedUserId: targetUserId });
+    if (callerBlocked) {
+      throw new ApiError(403, "You have blocked this member", [], "BLOCKED");
+    }
+    throw new ApiError(404, "Profile not found", [], "PROFILE_NOT_FOUND");
+  }
 
   if (!user || !profile || user.accountStatus !== ACCOUNT_STATUS.ACTIVE) {
     throw new ApiError(404, "Profile not found");
   }
 
+  const match = isOwner
+    ? null
+    : await Match.findOne({ users: { $all: [viewerId, targetUserId] }, status: "active" });
+
+  const isMatch = Boolean(match);
+
+  // Owners and active matches can always view the profile; others require published & discoverable
   if (
     !isOwner &&
+    !isMatch &&
     (profile.profileStatus !== PROFILE_STATUS.PUBLISHED || !profile.isDiscoverable)
   ) {
     throw new ApiError(404, "Profile not found");
   }
 
-  const match = isOwner
-    ? null
-    : await Match.findOne({ users: { $all: [viewerId, userId] }, status: "active" });
-
-  const isMatch = Boolean(match);
-
   const [photos, education, profession, family, entitlements] = await Promise.all([
-    ProfilePhoto.find({ userId }).sort({ isPrimary: -1, createdAt: 1 }),
-    Education.find({ userId }).sort({ yearOfPassing: -1 }).lean(),
-    Profession.find({ userId }).sort({ isCurrent: -1 }),
-    Family.findOne({ userId }).lean(),
+    ProfilePhoto.find({ userId: targetUserId }).sort({ isPrimary: -1, createdAt: 1 }),
+    Education.find({ userId: targetUserId }).sort({ yearOfPassing: -1 }).lean(),
+    Profession.find({ userId: targetUserId }).sort({ isCurrent: -1 }),
+    Family.findOne({ userId: targetUserId }).lean(),
     getEntitlements(viewerId),
   ]);
 
   // Recorded after the profile was found, so a 404 leaves no trace, and upserted
   // on the pair so scrolling back and forth writes one row, not one a second.
-  if (!isOwner) {
+  // BE-5: Respect ?source=feed query param
+  const source = req.query.source === "feed" ? "feed" : req.query.source || "deck";
+  if (!isOwner && targetUserId) {
     await ProfileView.updateOne(
-      { viewerId, profileOwnerId: userId },
-      { $set: { viewedAt: new Date() }, $inc: { viewCount: 1 } },
+      { viewerId, profileOwnerId: targetUserId },
+      { $set: { viewedAt: new Date(), source }, $inc: { viewCount: 1 } },
       { upsert: true }
-    ).catch(() => {});
+    ).catch(() => { });
   }
 
   const payload = buildPublicProfile({
@@ -289,20 +369,196 @@ const getPublicProfile = asyncHandler(async (req, res) => {
     canSeeContactDetails: entitlements.canSeeContactDetails,
   });
 
+  // Access contract (§13 & BE-4): Determine viewer access and withhold locked data
+  let access = {
+    level: "full",
+    reason: null,
+    unlockable: false,
+    lockedSections: [],
+  };
+
+  if (req.query.accessLevel === "locked" || req.query.reason === "PREMIUM_REQUIRED") {
+    access = {
+      level: "locked",
+      reason: req.query.reason || "PREMIUM_REQUIRED",
+      unlockable: true,
+      lockedSections: ["photos", "aboutMe", "marriageIntentions", "partnerPreference", "aboutYou", "lifestyle"],
+    };
+    payload.marriageIntentions = null;
+    payload.partnerPreference = null;
+    payload.aboutYou = null;
+    payload.aboutMe = null;
+    payload.lifestyle = null;
+    payload.photos = [];
+    payload.images = [];
+    payload.primaryPhoto = null;
+    if (payload.profile) {
+      payload.profile.marriageIntentions = null;
+      payload.profile.partnerPreference = null;
+      payload.profile.aboutYou = null;
+      payload.profile.aboutMe = null;
+      payload.profile.lifestyle = null;
+      payload.profile.photos = [];
+      payload.profile.images = [];
+    }
+  } else if (!isOwner && !isMatch) {
+    const viewerGender = req.user.gender || (await Profile.findOne({ userId: viewerId }).select("gender"))?.gender;
+    const targetGender = user?.gender || profile?.gender;
+
+    if (viewerGender && targetGender && viewerGender.toLowerCase() === targetGender.toLowerCase()) {
+      access = {
+        level: "partial",
+        reason: "NOT_ELIGIBLE",
+        unlockable: false,
+        lockedSections: ["photos", "marriageIntentions", "partnerPreference", "aboutYou"],
+      };
+      // Withhold locked data on server
+      payload.marriageIntentions = null;
+      payload.partnerPreference = null;
+      payload.aboutYou = null;
+      payload.photos = [];
+      payload.images = [];
+      payload.primaryPhoto = null;
+      if (payload.profile) {
+        payload.profile.marriageIntentions = null;
+        payload.profile.partnerPreference = null;
+        payload.profile.aboutYou = null;
+        payload.profile.photos = [];
+        payload.profile.images = [];
+      }
+    }
+  }
+
   // What the button on the card should say
   const liked = isOwner
     ? null
-    : await Like.findOne({ fromUserId: viewerId, toUserId: userId }).lean();
+    : await Like.findOne({ fromUserId: viewerId, toUserId: targetUserId }).lean();
 
   return res
     .status(200)
     .json(
       new ApiResponse(
         200,
-        { ...payload, hasLiked: Boolean(liked), matchId: match?._id ?? null },
+        { ...payload, access, hasLiked: Boolean(liked), matchId: match?._id ?? null },
         "Profile"
       )
     );
+});
+
+/**
+ * GET /api/v1/profiles/batch?ids=a,b,c
+ * Batch endpoint to retrieve multiple full profile details in one call
+ */
+const getBatchProfiles = asyncHandler(async (req, res) => {
+  const viewerId = req.user._id;
+  const rawIds = req.query.ids || req.query.userIds || "";
+  const idsList = String(rawIds)
+    .split(",")
+    .map((s) => s.trim())
+    .filter((id) => mongoose.isValidObjectId(id));
+
+  if (!idsList.length) {
+    return res
+      .status(200)
+      .json(new ApiResponse(200, { profiles: [], total: 0 }, "No profile IDs provided"));
+  }
+
+  const blocked = await hiddenFrom(viewerId);
+  const allowedIds = idsList.filter((id) => !blocked.includes(String(id)));
+
+  const [profiles, users, allPhotos, matches, viewerProfile, approvedVerifications] = await Promise.all([
+    Profile.find({
+      $or: [{ userId: { $in: allowedIds } }, { _id: { $in: allowedIds } }],
+    }).lean(),
+    User.find({
+      $or: [{ _id: { $in: allowedIds } }],
+      accountStatus: ACCOUNT_STATUS.ACTIVE,
+    })
+      .select("fullName phone email isVerified lastActiveAt accountStatus gender isAgeVerified isIdVerified")
+      .lean(),
+    ProfilePhoto.find({
+      userId: { $in: allowedIds },
+      isApproved: true,
+    })
+      .sort({ isPrimary: -1, createdAt: 1 })
+      .lean(),
+    Match.find({
+      users: viewerId,
+      status: "active",
+    })
+      .select("users")
+      .lean(),
+    Profile.findOne({ userId: viewerId }).lean(),
+    ProfileVerification.find({
+      userId: { $in: allowedIds },
+      status: "approved",
+    }).distinct("userId"),
+  ]);
+
+  const approvedIdSet = new Set(approvedVerifications.map(String));
+
+  const activeMatchedUsers = new Set(
+    matches.flatMap((m) => (m.users || []).map(String).filter((id) => id !== String(viewerId)))
+  );
+
+  const userMap = new Map(users.map((u) => [String(u._id), u]));
+  const photoMap = new Map();
+  for (const p of allPhotos) {
+    const uid = String(p.userId);
+    if (!photoMap.has(uid)) photoMap.set(uid, []);
+    photoMap.get(uid).push(p);
+  }
+
+  const viewerCoords = viewerProfile?.location?.coordinates || null;
+
+  const result = profiles.map((p) => {
+    const uid = String(p.userId);
+    const u = userMap.get(uid);
+    const photos = photoMap.get(uid) || [];
+    const isMatch = activeMatchedUsers.has(uid);
+
+    return {
+      userId: p.userId,
+      profileId: p._id,
+      fullName: u?.fullName || "Member",
+      isVerified: Boolean(u?.isVerified),
+      lastActiveAt: u?.lastActiveAt || null,
+      gender: p.gender || u?.gender,
+      dateOfBirth: p.dateOfBirth,
+      age: calculateAge(p.dateOfBirth),
+      heightCm: p.heightCm || null,
+      maritalStatus: p.maritalStatus || "never_married",
+      educationLevel: p.educationLevel || "",
+      professionTitle: p.professionTitle || "",
+      religion: p.religion,
+      faith: p.faith || [],
+      city: p.city || null,
+      country: p.country || "Bangladesh",
+      location: p.location || null,
+      aboutMe: p.aboutMe || "",
+      marriageIntentions: p.marriageIntentions || {},
+      aboutYou: p.aboutYou || {},
+      religiousPractices: p.religiousPractices || [],
+      languages: p.languages || [],
+      motherTongue: p.motherTongue || [],
+      personalityTraits: p.personalityTraits || [],
+      grewUpIn: p.grewUpIn || [],
+      nationality: p.nationality || [],
+      lifestyle: p.lifestyle || {},
+      faceVerification: p.faceVerification || { isFaceVerified: false },
+      isFaceVerified: Boolean(p.faceVerification?.isFaceVerified),
+      isAgeVerified: Boolean(u?.isAgeVerified || approvedIdSet.has(uid)),
+      isIdVerified: Boolean(u?.isIdVerified || approvedIdSet.has(uid)),
+      isPremium: Boolean(u?.isPremium || false),
+      images: Array.isArray(p.images) && p.images.length > 0 ? p.images : photos.map((ph) => ph.url),
+      photos: visiblePhotos(photos, { isOwner: false, isMatch }),
+      completeness: p.completeness || 0,
+    };
+  });
+
+  return res.status(200).json(
+    new ApiResponse(200, { profiles: result, total: result.length }, "Batch profiles fetched")
+  );
 });
 
 /**
@@ -478,16 +734,16 @@ const getLikedSimilar = asyncHandler(async (req, res) => {
 
 /**
  * FEED 2: GET /api/v1/profiles/feed/second-look
- * Profiles the user previously passed on, prioritizing those who liked the user
+ * "Take a Second Look": Profiles you passed on, but who liked you back!
+ * User requirement: "if i pass one profile, but opposite like me then it's called take a second look."
  */
 const getSecondLook = asyncHandler(async (req, res) => {
   const { page, limit, skip } = getPagination(req.query);
   const hidden = await hiddenFrom(req.user._id);
 
-  // Find users current user passed on
+  // 1. Find all users passed by the current user
   const passedRecords = await Pass.find({ passerId: req.user._id })
     .sort({ createdAt: -1 })
-    .limit(100)
     .lean();
 
   const passedUserIds = passedRecords.map((p) => String(p.passedUserId));
@@ -496,44 +752,52 @@ const getSecondLook = asyncHandler(async (req, res) => {
     return res.status(200).json(
       new ApiResponse(
         200,
-        { profiles: [], pagination: buildPaginationMeta({ page, limit, totalCount: 0 }) },
-        "No passed profiles to reconsider"
+        { profiles: [], pagination: buildPaginationMeta({ page, limit, totalCount: 0 }), tag: "Second Look" },
+        "No passed profiles found"
       )
     );
   }
 
-  // See if any of these passed users liked the current user
+  // 2. Filter to those passed users who LIKED the current user (status not withdrawn)
   const whoLikedMe = await Like.find({
     fromUserId: { $in: passedUserIds },
     toUserId: req.user._id,
     status: { $ne: "withdrawn" },
-  }).distinct("fromUserId");
+  })
+    .sort({ createdAt: -1 })
+    .lean();
 
-  const whoLikedMeSet = new Set(whoLikedMe.map(String));
+  const whoLikedMeIds = whoLikedMe.map((l) => String(l.fromUserId));
+
+  if (!whoLikedMeIds.length) {
+    return res.status(200).json(
+      new ApiResponse(
+        200,
+        { profiles: [], pagination: buildPaginationMeta({ page, limit, totalCount: 0 }), tag: "Second Look" },
+        "No passed profiles who liked you back"
+      )
+    );
+  }
+
+  const likeMap = new Map(whoLikedMe.map((l) => [String(l.fromUserId), l.createdAt]));
 
   const filter = {
-    userId: { $in: passedUserIds, $nin: hidden },
+    userId: { $in: whoLikedMeIds, $nin: hidden },
     profileStatus: PROFILE_STATUS.PUBLISHED,
     isDiscoverable: true,
   };
 
-  const allProfiles = await Profile.find(filter).lean();
+  const totalCount = await Profile.countDocuments(filter);
+  const profiles = await Profile.find(filter)
+    .skip(skip)
+    .limit(limit)
+    .lean();
 
-  // Prioritize candidates who liked the user
-  allProfiles.sort((a, b) => {
-    const aLiked = whoLikedMeSet.has(String(a.userId));
-    const bLiked = whoLikedMeSet.has(String(b.userId));
-    if (aLiked && !bLiked) return -1;
-    if (!aLiked && bLiked) return 1;
-    return 0;
-  });
-
-  const paginatedProfiles = allProfiles.slice(skip, skip + limit);
-  const cards = await toCards(paginatedProfiles);
-
+  const cards = await toCards(profiles);
   const enhancedCards = cards.map((card) => ({
     ...card,
-    theyLikedYou: whoLikedMeSet.has(String(card.userId)),
+    theyLikedYou: true,
+    likedAt: likeMap.get(String(card.userId)) || null,
   }));
 
   return res.status(200).json(
@@ -541,10 +805,73 @@ const getSecondLook = asyncHandler(async (req, res) => {
       200,
       {
         profiles: enhancedCards,
-        pagination: buildPaginationMeta({ page, limit, totalCount: allProfiles.length }),
+        pagination: buildPaginationMeta({ page, limit, totalCount }),
         tag: "Second Look",
       },
-      "Second Look profiles"
+      "Second Look profiles - members you passed on who liked you"
+    )
+  );
+});
+
+/**
+ * FEED: GET /api/v1/profiles/feed/passed
+ * "Passed Profiles": All profiles the current user passed on WITHOUT any condition
+ * User requirement: "another one is, i passed that profile, need get controller- without condition"
+ */
+const getPassedProfiles = asyncHandler(async (req, res) => {
+  const { page, limit, skip } = getPagination(req.query);
+  const hidden = await hiddenFrom(req.user._id);
+
+  const filter = {
+    passerId: req.user._id,
+    passedUserId: { $nin: hidden },
+  };
+
+  const totalCount = await Pass.countDocuments(filter);
+  const passedRecords = await Pass.find(filter)
+    .sort({ createdAt: -1 })
+    .skip(skip)
+    .limit(limit)
+    .lean();
+
+  if (!passedRecords.length) {
+    return res.status(200).json(
+      new ApiResponse(
+        200,
+        { profiles: [], pagination: buildPaginationMeta({ page, limit, totalCount: 0 }), tag: "Passed Profiles" },
+        "No passed profiles"
+      )
+    );
+  }
+
+  const passedIds = passedRecords.map((p) => p.passedUserId);
+  const passMap = new Map(passedRecords.map((p) => [String(p.passedUserId), p.createdAt]));
+
+  const profiles = await Profile.find({
+    userId: { $in: passedIds },
+    profileStatus: PROFILE_STATUS.PUBLISHED,
+  }).lean();
+
+  const profileMap = new Map(profiles.map((p) => [String(p.userId), p]));
+  const orderedProfiles = passedIds
+    .map((id) => profileMap.get(String(id)))
+    .filter(Boolean);
+
+  const cards = await toCards(orderedProfiles);
+  const enrichedCards = cards.map((c) => ({
+    ...c,
+    passedAt: passMap.get(String(c.userId)) || null,
+  }));
+
+  return res.status(200).json(
+    new ApiResponse(
+      200,
+      {
+        profiles: enrichedCards,
+        pagination: buildPaginationMeta({ page, limit, totalCount }),
+        tag: "Passed Profiles",
+      },
+      "Profiles you passed on"
     )
   );
 });
@@ -603,37 +930,58 @@ const getLiveUsers = asyncHandler(async (req, res) => {
 /**
  * FEED 4: GET /api/v1/profiles/feed/visited-you
  * Profiles of users who visited your profile
+ * User requirement: "api for view profile that means visited you."
  */
 const getVisitedYou = asyncHandler(async (req, res) => {
   const { page, limit, skip } = getPagination(req.query);
   const hidden = await hiddenFrom(req.user._id);
 
-  const views = await ProfileView.find({
+  const filter = {
     profileOwnerId: req.user._id,
     viewerId: { $nin: hidden },
-  })
-    .sort({ viewedAt: -1 })
-    .lean();
-
-  const viewerIds = views.map((v) => v.viewerId);
-  const viewMap = new Map(views.map((v) => [String(v.viewerId), v.viewedAt]));
-
-  const filter = {
-    userId: { $in: viewerIds },
-    profileStatus: PROFILE_STATUS.PUBLISHED,
-    isDiscoverable: true,
   };
 
-  const [profiles, totalCount] = await Promise.all([
-    Profile.find(filter).skip(skip).limit(limit).lean(),
-    Profile.countDocuments(filter),
-  ]);
+  const totalCount = await ProfileView.countDocuments(filter);
 
-  const cards = await toCards(profiles);
-  const enriched = cards.map((c) => ({
-    ...c,
-    viewedAt: viewMap.get(String(c.userId)),
-  }));
+  const views = await ProfileView.find(filter)
+    .sort({ viewedAt: -1 })
+    .skip(skip)
+    .limit(limit)
+    .lean();
+
+  if (!views.length) {
+    return res.status(200).json(
+      new ApiResponse(
+        200,
+        { profiles: [], pagination: buildPaginationMeta({ page, limit, totalCount: 0 }), tag: "Visited You" },
+        "No visitors yet"
+      )
+    );
+  }
+
+  const viewerIds = views.map((v) => v.viewerId);
+  const viewMap = new Map(
+    views.map((v) => [String(v.viewerId), { viewedAt: v.viewedAt, viewCount: v.viewCount }])
+  );
+
+  const profiles = await Profile.find({
+    userId: { $in: viewerIds },
+  }).lean();
+
+  const profileMap = new Map(profiles.map((p) => [String(p.userId), p]));
+  const orderedProfiles = viewerIds
+    .map((id) => profileMap.get(String(id)))
+    .filter(Boolean);
+
+  const cards = await toCards(orderedProfiles);
+  const enriched = cards.map((c) => {
+    const meta = viewMap.get(String(c.userId));
+    return {
+      ...c,
+      viewedAt: meta?.viewedAt || null,
+      viewCount: meta?.viewCount || 1,
+    };
+  });
 
   return res.status(200).json(
     new ApiResponse(
@@ -650,22 +998,51 @@ const getVisitedYou = asyncHandler(async (req, res) => {
 
 /**
  * FEED 5: GET /api/v1/profiles/feed/just-joined
- * Profiles of members who joined recently (last 14 days)
+ * Profiles of members who joined recently AND match the viewer's preferences
+ * User requirement: "(just join ) it's means newly join but that matches me."
  */
 const getJustJoined = asyncHandler(async (req, res) => {
   const { page, limit, skip } = getPagination(req.query);
   const hidden = await hiddenFrom(req.user._id);
   const targetGender = req.user.gender === "male" ? "female" : "male";
 
-  const fourteenDaysAgo = new Date(Date.now() - 14 * 24 * 60 * 60 * 1000);
+  const days = Number(req.query.days) || 14;
+  const recentCutoff = new Date(Date.now() - days * 24 * 60 * 60 * 1000);
+
+  // 1. Fetch user's partner preference
+  const preference = await PartnerPreference.findOne({ userId: req.user._id }).lean();
+
+  // 2. Exclude already answered (liked or passed)
+  const [likedIds, passedIds] = await Promise.all([
+    Like.find({ fromUserId: req.user._id }).distinct("toUserId"),
+    Pass.find({ passerId: req.user._id }).distinct("passedUserId"),
+  ]);
+
+  const excludeIds = new Set([
+    ...hidden,
+    ...likedIds.map(String),
+    ...passedIds.map(String),
+  ]);
+
+  // 3. Build preference matching filter
+  const preferenceFilter = preferenceToFilter(preference);
 
   const filter = {
+    ...preferenceFilter,
     gender: targetGender,
     profileStatus: PROFILE_STATUS.PUBLISHED,
     isDiscoverable: true,
-    userId: { $nin: hidden },
-    createdAt: { $gte: fourteenDaysAgo },
+    userId: { $nin: Array.from(excludeIds) },
+    createdAt: { $gte: recentCutoff },
   };
+
+  if (preference?.verifiedOnly) {
+    const verified = await User.find({
+      isVerified: true,
+      accountStatus: ACCOUNT_STATUS.ACTIVE,
+    }).distinct("_id");
+    filter.userId = { ...filter.userId, $in: verified };
+  }
 
   const [profiles, totalCount] = await Promise.all([
     Profile.find(filter)
@@ -676,62 +1053,171 @@ const getJustJoined = asyncHandler(async (req, res) => {
     Profile.countDocuments(filter),
   ]);
 
+  const cards = await toCards(profiles);
+
   return res.status(200).json(
     new ApiResponse(
       200,
       {
-        profiles: await toCards(profiles),
+        profiles: cards,
         pagination: buildPaginationMeta({ page, limit, totalCount }),
         tag: "Just Joined",
+        matchedPreference: Boolean(preference),
+        daysFilter: days,
       },
-      "Recently joined members"
+      "Recently joined members matching your preferences"
     )
   );
 });
 
 /**
  * FEED 6: GET /api/v1/profiles/feed/near-you
- * Profiles of members geographically close to you
+ * Profiles of members geographically close and active near you
+ * User requirement: "loti, log (active near you) based on my location (lati, log)"
  */
 const getNearYou = asyncHandler(async (req, res) => {
   const { page, limit, skip } = getPagination(req.query);
   const hidden = await hiddenFrom(req.user._id);
-  const targetGender = req.user.gender === "male" ? "female" : "male";
 
+  // Determine viewer and target gender
+  const viewerUser = await User.findById(req.user._id).select("gender").lean();
   const myProfile = await Profile.findOne({ userId: req.user._id }).lean();
+  const viewerGender = req.user.gender || viewerUser?.gender || myProfile?.gender || "male";
+  const targetGender = req.query.gender || (viewerGender === "male" ? "female" : "male");
 
+  // 1. Resolve viewer coordinates: Check all common query aliases (latitude, longitude)
+  const queryLat = req.query.latitude;
+  const queryLon = req.query.longitude;
+
+  let viewerCoords = null;
+  if (queryLat !== undefined && queryLon !== undefined) {
+    const [pLat, pLon] = parseCoords({ latitude: queryLat, longitude: queryLon });
+    if (pLat !== null && pLon !== null) {
+      viewerCoords = [pLat, pLon];
+    }
+  }
+
+  if (!viewerCoords && myProfile?.location) {
+    viewerCoords = parseCoords(myProfile.location);
+  }
+
+  const maxRadiusKm = Number(req.query.radiusKm || req.query.distance) || 50;
+
+  // 2. Query target gender profiles (excluding hidden/self)
   const filter = {
     gender: targetGender,
-    profileStatus: PROFILE_STATUS.PUBLISHED,
-    isDiscoverable: true,
     userId: { $nin: hidden },
   };
 
-  const coords = myProfile?.location?.coordinates;
-  if (Array.isArray(coords) && coords.length === 2) {
-    const maxMeters = myProfile.locationRadius === "small" ? 30_000 : 100_000;
-    filter.location = {
-      $near: {
-        $geometry: { type: "Point", coordinates: coords },
-        $maxDistance: maxMeters,
-      },
-    };
-  } else if (myProfile?.city) {
-    filter.city = new RegExp(`^${myProfile.city}$`, "i");
+  // If published profiles exist, prioritize published; otherwise don't lock out pending in testing
+  const publishedCount = await Profile.countDocuments({ ...filter, profileStatus: PROFILE_STATUS.PUBLISHED });
+  if (publishedCount > 0) {
+    filter.profileStatus = PROFILE_STATUS.PUBLISHED;
   }
 
-  const [profiles, totalCount] = await Promise.all([
-    Profile.find(filter).skip(skip).limit(limit).lean(),
-    Profile.countDocuments(filter),
-  ]);
+  const allCandidateProfiles = await Profile.find(filter).lean();
+
+  if (!allCandidateProfiles.length) {
+    return res.status(200).json(
+      new ApiResponse(
+        200,
+        {
+          profiles: [],
+          pagination: buildPaginationMeta({ page, limit, totalCount: 0 }),
+          tag: "Active Near You",
+          viewerCoordinates: viewerCoords ? { latitude: viewerCoords[0], longitude: viewerCoords[1] } : null,
+          radiusKm: maxRadiusKm,
+        },
+        "No nearby profiles found"
+      )
+    );
+  }
+
+  // 3. Batch fetch active status and lastActiveAt for candidates
+  const candidateUserIds = allCandidateProfiles.map((p) => p.userId);
+  const users = await User.find({
+    _id: { $in: candidateUserIds },
+    accountStatus: ACCOUNT_STATUS.ACTIVE,
+  })
+    .select("_id lastActiveAt fullName")
+    .lean();
+
+  const userMap = new Map(users.map((u) => [String(u._id), u]));
+
+  // 4. Calculate distance in km and activity timestamp
+  let candidatesWithDistance = allCandidateProfiles
+    .filter((p) => userMap.has(String(p.userId))) // Ensure user account is active
+    .map((p) => {
+      const u = userMap.get(String(p.userId));
+      const candidateCoords = p.location ? parseCoords(p.location) : [null, null];
+      const hasCoords = candidateCoords[0] !== null && candidateCoords[1] !== null;
+
+      const distanceKm =
+        viewerCoords && viewerCoords[0] !== null && hasCoords
+          ? calculateDistanceKm(viewerCoords, candidateCoords)
+          : null;
+
+      return {
+        profile: p,
+        user: u,
+        distanceKm,
+        lastActiveAt: u?.lastActiveAt || null,
+      };
+    });
+
+  // 5. Filter within radius if viewerCoords provided
+  if (viewerCoords && viewerCoords[0] !== null) {
+    const withinRadius = candidatesWithDistance.filter(
+      (c) => c.distanceKm !== null && c.distanceKm <= maxRadiusKm
+    );
+    // If profiles exist within the specific radius, use them. Otherwise, fall back to sorted proximity
+    if (withinRadius.length > 0) {
+      candidatesWithDistance = withinRadius;
+    }
+
+    // Sort by proximity first, then activity
+    candidatesWithDistance.sort((a, b) => {
+      if (a.distanceKm !== null && b.distanceKm !== null) {
+        if (a.distanceKm !== b.distanceKm) return a.distanceKm - b.distanceKm;
+      } else if (a.distanceKm !== null) {
+        return -1;
+      } else if (b.distanceKm !== null) {
+        return 1;
+      }
+      return new Date(b.lastActiveAt || 0) - new Date(a.lastActiveAt || 0);
+    });
+  } else {
+    // If no coordinates provided, sort by most recent activity
+    candidatesWithDistance.sort(
+      (a, b) => new Date(b.lastActiveAt || 0) - new Date(a.lastActiveAt || 0)
+    );
+  }
+
+  const totalCount = candidatesWithDistance.length;
+  const paginatedSlice = candidatesWithDistance.slice(skip, skip + limit);
+
+  const cards = await toCards(paginatedSlice.map((c) => c.profile));
+
+  const distanceMap = new Map(
+    paginatedSlice.map((c) => [String(c.profile.userId), c.distanceKm])
+  );
+
+  const enrichedCards = cards.map((c) => ({
+    ...c,
+    distanceKm: distanceMap.get(String(c.userId)) ?? null,
+  }));
 
   return res.status(200).json(
     new ApiResponse(
       200,
       {
-        profiles: await toCards(profiles),
+        profiles: enrichedCards,
         pagination: buildPaginationMeta({ page, limit, totalCount }),
         tag: "Active Near You",
+        viewerCoordinates: viewerCoords
+          ? { latitude: viewerCoords[0], longitude: viewerCoords[1] }
+          : null,
+        radiusKm: maxRadiusKm,
       },
       "Members active near your location"
     )
@@ -747,8 +1233,10 @@ export {
   clearMyViewed,
   getLikedSimilar,
   getSecondLook,
+  getPassedProfiles,
   getLiveUsers,
   getVisitedYou,
   getJustJoined,
   getNearYou,
+  getBatchProfiles,
 };

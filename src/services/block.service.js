@@ -35,3 +35,18 @@ export const isBlockedBetween = async (one, two) =>
       ],
     })
   );
+
+/**
+ * Returns "me" if viewerId blocked otherId, "them" if otherId blocked viewerId, or null.
+ */
+export const getBlockStatusBetween = async (viewerId, otherId) => {
+  const block = await Block.findOne({
+    $or: [
+      { blockerId: viewerId, blockedUserId: otherId },
+      { blockerId: otherId, blockedUserId: viewerId },
+    ],
+  }).lean();
+
+  if (!block) return null;
+  return String(block.blockerId) === String(viewerId) ? "me" : "them";
+};

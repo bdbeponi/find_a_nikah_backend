@@ -53,6 +53,7 @@ export const MARITAL_STATUSES = [
   "divorced",
   "widowed",
   "separated",
+  "annulled",
 ];
 
 export const RELIGIONS = [
@@ -96,6 +97,7 @@ export const MATCH_STATUSES = ["active", "unmatched"];
 export const REPORT_REASONS = [
   "fake_profile",
   "harassment",
+  "inappropriate_content",
   "inappropriate_photo",
   "spam",
   "underage",
@@ -103,14 +105,59 @@ export const REPORT_REASONS = [
   "other",
 ];
 
+export const POST_REPORT_REASONS = [
+  "inappropriate_content",
+  "harassment",
+  "spam",
+  "other",
+];
+
+export const COMMENT_REPORT_REASONS = [
+  "inappropriate_content",
+  "harassment",
+  "spam",
+  "other",
+];
+
+export const USER_REPORT_REASONS = [
+  "fake_profile",
+  "harassment",
+  "inappropriate_photo",
+  "spam",
+  "underage",
+  "already_married",
+  "other",
+];
+
+export const REPORT_REASON_LABELS = {
+  inappropriate_content: "Inappropriate Content",
+  harassment: "Harassment or Hate Speech",
+  spam: "Spam or Scam",
+  fake_profile: "Fake Profile or Impersonation",
+  inappropriate_photo: "Inappropriate Photo",
+  underage: "Underage Member",
+  already_married: "Already Married",
+  other: "Other",
+};
+
 export const REPORT_STATUSES = ["open", "reviewing", "resolved", "dismissed"];
 
-export const MESSAGE_TYPES = ["text", "image", "system"];
+export const MESSAGE_TYPES = ["text", "image", "audio", "system"];
 
 export const NOTIFICATION_TYPES = [
+  "like",
   "like_received",
+  "match",
   "match_created",
+  "compliment",
+  "complement_received",
+  "message",
   "message_received",
+  "feed_like",
+  "feed_comment",
+  "feed_reply",
+  "support_reply",
+  "ticket_updated",
   "profile_approved",
   "profile_rejected",
   "verification_approved",
@@ -118,6 +165,27 @@ export const NOTIFICATION_TYPES = [
   "subscription_expiring",
   "system",
 ];
+
+export const SUPPORT_TICKET_STATUSES = [
+  "open",
+  "in_progress",
+  "waiting_for_user",
+  "resolved",
+  "closed",
+];
+
+export const SUPPORT_TICKET_CATEGORIES = [
+  "general",
+  "account",
+  "billing",
+  "profile",
+  "chat",
+  "verification",
+  "safety",
+  "other",
+];
+
+export const SUPPORT_TICKET_PRIORITIES = ["low", "medium", "high", "urgent"];
 
 export const VERIFICATION_STATUSES = ["pending", "approved", "rejected"];
 

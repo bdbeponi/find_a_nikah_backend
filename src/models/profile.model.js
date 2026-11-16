@@ -101,6 +101,7 @@ const profileSchema = new Schema(
     marriageIntentions: {
       getToknowDuration: { type: String, enum: KNOW_DURATIONS },
       marriageTimeline: { type: String, enum: MARRIAGE_TIMELINES },
+      involveFamily: { type: String, trim: true },
     },
 
     // Step 15, 16: Faith & Religious practice
@@ -151,6 +152,7 @@ const profileSchema = new Schema(
     },
 
     // Location: coordinates object { longitude, latitude, distance } or country only
+    city: { type: String, trim: true },
     country: { type: String, trim: true, default: "Bangladesh" },
     location: {
       type: {

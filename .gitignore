@@ -14,3 +14,8 @@ npm-debug.log*
 Thumbs.db
 .vscode/
 .idea/
+
+
+# Firebase service account credentials
+firebase-service-account.json
+firebase-service-account.json.json

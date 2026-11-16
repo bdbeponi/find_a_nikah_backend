@@ -11,6 +11,11 @@ import {
   confirmPhone,
   forgotPassword,
   resetPassword,
+  changePassword,
+  googleSignIn,
+  appleSignIn,
+  socialLogin,
+  deleteAccount,
 } from "../controllers/auth.controllers.js";
 
 const router = Router();
@@ -85,5 +90,17 @@ router.route("/otp/verify").post(verifyJWT, credentialLimiter, confirmPhone);
 
 router.route("/forgot-password").post(ipLimiter, otpLimiter, forgotPassword);
 router.route("/reset-password").post(ipLimiter, credentialLimiter, resetPassword);
+router
+  .route("/change-password")
+  .post(verifyJWT, credentialLimiter, changePassword)
+  .patch(verifyJWT, credentialLimiter, changePassword);
+
+// Social authentication (B-02)
+router.route("/google").post(ipLimiter, googleSignIn);
+router.route("/apple").post(ipLimiter, appleSignIn);
+router.route("/social").post(ipLimiter, socialLogin);
+
+// Account deletion (B-03)
+router.route("/delete-account").delete(verifyJWT, deleteAccount);
 
 export default router;

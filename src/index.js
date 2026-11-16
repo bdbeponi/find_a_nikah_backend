@@ -6,6 +6,7 @@ import { assertEnv } from "./config/env.js";
 import { app } from "./app.js";
 import connectDB from "./db/index.js";
 import { initSocket } from "./socket/index.js";
+import { initFirebase } from "./services/fcm.service.js";
 
 // Before anything else. A server that boots on placeholder secrets looks
 // perfectly healthy and signs tokens anybody can forge.
@@ -27,6 +28,7 @@ connectDB()
     // Chat and notifications ride on the same HTTP server, so there is one
     // port, one TLS certificate and one thing to restart.
     initSocket(server);
+    initFirebase();
 
     // Without this a deploy restart cuts requests off mid-flight.
     const shutdown = (signal) => {

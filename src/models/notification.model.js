@@ -8,6 +8,24 @@ const notificationSchema = new Schema(
       ref: "User",
       required: true,
     },
+    // The user who triggered the event (the liker, commenter, match partner)
+    actorId: {
+      type: Schema.Types.ObjectId,
+      ref: "User",
+    },
+    actor: {
+      id: { type: String },
+      name: { type: String, trim: true },
+      photoUrl: { type: String, trim: true },
+    },
+    postId: {
+      type: Schema.Types.ObjectId,
+      ref: "FeedPost",
+    },
+    conversationId: {
+      type: Schema.Types.ObjectId,
+      ref: "Conversation",
+    },
     type: { type: String, enum: NOTIFICATION_TYPES, required: true },
 
     title: { type: String, required: true, trim: true, maxlength: 200 },

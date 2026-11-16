@@ -41,6 +41,30 @@ const userSchema = new Schema(
       sparse: true,
       default: undefined,
     },
+    // Auto-generated Feed handle, e.g. "ayat_n4821"
+    handle: {
+      type: String,
+      unique: true,
+      sparse: true,
+      trim: true,
+      lowercase: true,
+      index: true,
+    },
+    googleId: {
+      type: String,
+      sparse: true,
+      index: true,
+    },
+    appleId: {
+      type: String,
+      sparse: true,
+      index: true,
+    },
+    authProvider: {
+      type: String,
+      enum: ["local", "google", "apple"],
+      default: "local",
+    },
     // Onboarding progress
     onboardingStep: {
       type: Number,
@@ -86,6 +110,10 @@ const userSchema = new Schema(
       type: Boolean,
       default: false,
     },
+    isPremium: {
+      type: Boolean,
+      default: false,
+    },
     verifiedAt: {
       type: Date,
     },
@@ -94,6 +122,36 @@ const userSchema = new Schema(
     lastActiveAt: {
       type: Date,
       default: Date.now,
+    },
+    settings: {
+      messageNotifications: { type: Boolean, default: true },
+      messagePreview: { type: Boolean, default: true },
+      matchNotifications: { type: Boolean, default: true },
+      likeNotifications: { type: Boolean, default: true },
+      activityNotifications: { type: Boolean, default: true },
+      readReceipts: { type: Boolean, default: true },
+      showOnlineStatus: { type: Boolean, default: true },
+      allowMessagesFrom: {
+        type: String,
+        enum: ["matches", "everyone"],
+        default: "matches",
+      },
+      profileVisibility: {
+        type: String,
+        enum: ["everyone", "liked_only", "hidden", "visible", "incognito"],
+        default: "everyone",
+      },
+      blockSocialChatRequests: { type: Boolean, default: false },
+      blockPhoneContacts: { type: Boolean, default: false },
+      blockedContacts: [
+        {
+          phone: { type: String, trim: true },
+          name: { type: String, trim: true, default: "Contact" },
+          addedAt: { type: Date, default: Date.now },
+        },
+      ],
+      language: { type: String, default: "en" },
+      goldBadgeVisible: { type: Boolean, default: true },
     },
     /**
      * When the password last changed. Read by verifyJWT, shown on no screen.

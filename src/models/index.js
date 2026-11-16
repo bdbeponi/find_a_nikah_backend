@@ -18,17 +18,28 @@ export { ProfileVerification } from "./profileVerification.model.js";
 // Discovery and interaction
 export { ProfileView } from "./profileView.model.js";
 export { Like } from "./like.model.js";
+export { Favorite } from "./favorite.model.js";
 export { Pass } from "./pass.model.js";
 export { Match, orderPair } from "./match.model.js";
 export { Block } from "./block.model.js";
 export { Report } from "./report.model.js";
 
-// Chat
+// Chat & Support
 export { Conversation } from "./conversation.model.js";
 export { Message } from "./message.model.js";
+export { SupportTicket } from "./supportTicket.model.js";
+
+// Community Feed
+export { FeedTopic } from "./feedTopic.model.js";
+export { FeedPost } from "./feedPost.model.js";
+export { FeedComment } from "./feedComment.model.js";
+export { FeedLike } from "./feedLike.model.js";
+export { FeedFollow } from "./feedFollow.model.js";
+export { FeedMute } from "./feedMute.model.js";
 
 // Notifications, money
 export { Notification } from "./notification.model.js";
+export { Device } from "./device.model.js";
 export { SubscriptionPlan } from "./subscriptionPlan.model.js";
 export { Subscription } from "./subscription.model.js";
 export { Payment } from "./payment.model.js";

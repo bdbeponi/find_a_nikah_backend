@@ -13,6 +13,15 @@ const reportSchema = new Schema(
       ref: "User",
       required: true,
     },
+    targetType: {
+      type: String,
+      enum: ["user", "post", "comment", "feedUser"],
+      default: "user",
+    },
+    targetId: {
+      type: Schema.Types.ObjectId,
+      default: null,
+    },
 
     reason: { type: String, enum: REPORT_REASONS, required: true },
     description: { type: String, trim: true, maxlength: 2000 },

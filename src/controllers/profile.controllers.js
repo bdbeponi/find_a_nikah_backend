@@ -4,6 +4,7 @@ import { asyncHandler } from "../utils/asyncHandler.js";
 import { ApiError } from "../utils/apiError.js";
 import { ApiResponse } from "../utils/apiResponse.js";
 import { requireString } from "../utils/requireString.js";
+import { User } from "../models/user.model.js";
 import { Profile } from "../models/profile.model.js";
 import { Education } from "../models/education.model.js";
 import { Profession } from "../models/profession.model.js";
@@ -11,6 +12,10 @@ import { Family } from "../models/family.model.js";
 import { PartnerPreference } from "../models/partnerPreference.model.js";
 import { ProfilePhoto } from "../models/profilePhoto.model.js";
 import { ProfileVerification } from "../models/profileVerification.model.js";
+import { Like } from "../models/like.model.js";
+import { Pass } from "../models/pass.model.js";
+import { Match } from "../models/match.model.js";
+import { ProfileView } from "../models/profileView.model.js";
 import {
   MAX_AGE,
   MIN_AGE,
@@ -80,26 +85,79 @@ export const pickProfileFields = (body = {}) => {
     "aboutMe",
     "motherTongue",
     "nationality",
+    "grewUpIn",
+    "ethnicity",
+    "languages",
+    "educationLevel",
+    "professionTitle",
+    "marriageIntentions",
+    "religiousPractices",
+    "lifestyle",
+    "aboutYou",
+    "personalityTraits",
+    "interests",
+    "images",
+    "accountType",
+    "profileFor",
+    "intent",
+    "referralSource",
   ];
 
   const out = {};
   for (const field of allowed) {
     if (body[field] !== undefined) out[field] = body[field];
   }
+  if (body.Ethnicity !== undefined && out.ethnicity === undefined) {
+    out.ethnicity = body.Ethnicity;
+  }
+  if (body.Nationality !== undefined && out.nationality === undefined) {
+    out.nationality = body.Nationality;
+  }
+  if (body["Grew up in"] !== undefined && out.grewUpIn === undefined) {
+    out.grewUpIn = body["Grew up in"];
+  }
   if (out.sect && !out.faith) {
-    out.faith = out.sect;
+    out.faith = Array.isArray(out.sect) ? out.sect : [out.sect];
     delete out.sect;
   }
+  if (out.faith && !Array.isArray(out.faith)) {
+    out.faith = [out.faith];
+  }
 
-  // GeoJSON wants [longitude, latitude], and the two arrive from the client as
-  // named numbers precisely so nobody has to remember which order that is.
-  const { longitude, latitude } = body;
-  if (longitude !== undefined && latitude !== undefined) {
-    const lng = Number(longitude);
-    const lat = Number(latitude);
+  if (body.involveFamily !== undefined) {
+    out.marriageIntentions = {
+      ...(out.marriageIntentions || {}),
+      involveFamily: String(body.involveFamily).trim(),
+    };
+  }
+
+  // Support flexible location formats: { latitude, longitude } or { lat, lng } or location object
+  const rawLng =
+    body.longitude ??
+    body.lng ??
+    body.location?.coordinates?.[0] ??
+    body.location?.coordinates?.longitude;
+  const rawLat =
+    body.latitude ??
+    body.lat ??
+    body.location?.coordinates?.[1] ??
+    body.location?.coordinates?.latitude;
+
+  if (rawLng !== undefined && rawLat !== undefined) {
+    const lng = Number(rawLng);
+    const lat = Number(rawLat);
     if (Number.isFinite(lng) && Number.isFinite(lat)) {
-      out.location = { type: "Point", coordinates: [lng, lat] };
+      out.location = {
+        type: "Point",
+        coordinates: {
+          longitude: lng,
+          latitude: lat,
+          ...(Number.isFinite(body.distance) ? { distance: Number(body.distance) } : {}),
+        },
+      };
     }
+  } else if (body.location && typeof body.location === "object") {
+    out.location = body.location;
   }
 
   return out;
@@ -147,53 +205,194 @@ const refreshCompleteness = async (userId) => {
   return completeness;
 };
 
-/** GET /api/v1/profile/me - everything the edit screen needs, in one call. */
+/**
+ * GET /api/v1/profile/me
+ * GET /api/v1/profiles/me
+ *
+ * Logged user-profile controller:
+ * Returns all profile data (user, profile, education, profession, family, preference, photos, verification, completeness)
+ * along with interaction metrics:
+ * - likedCount (logged profile did liked to other)
+ * - whoLikedMeCount / likesReceivedCount (other people like me)
+ * - complementCount / complementsReceivedCount (other people complement to me)
+ * - counts object with passed, matches, views
+ */
 const getMyProfile = asyncHandler(async (req, res) => {
   const userId = req.user._id;
 
-  const [profile, education, profession, family, preference, photos, verification] =
-    await Promise.all([
-      Profile.findOne({ userId }),
-      Education.find({ userId }).sort({ yearOfPassing: -1 }),
-      Profession.find({ userId }).sort({ isCurrent: -1, fromYear: -1 }),
-      Family.findOne({ userId }),
-      PartnerPreference.findOne({ userId }),
-      ProfilePhoto.find({ userId }).sort({ isPrimary: -1, createdAt: 1 }),
-      ProfileVerification.findOne({ userId }).sort({ createdAt: -1 }),
-    ]);
+  const [
+    userDoc,
+    profile,
+    education,
+    profession,
+    family,
+    preference,
+    photos,
+    verification,
+    likedCount,
+    whoLikedMeCount,
+    complementCount,
+    complementsReceived,
+    plainLikedMeCount,
+    passedCount,
+    matchesCount,
+    profileViewsCount,
+  ] = await Promise.all([
+    User.findById(userId).select("-password").lean(),
+    Profile.findOne({ userId }).lean(),
+    Education.find({ userId }).sort({ yearOfPassing: -1 }).lean(),
+    Profession.find({ userId }).sort({ isCurrent: -1, fromYear: -1 }).lean(),
+    Family.findOne({ userId }).lean(),
+    PartnerPreference.findOne({ userId }).lean(),
+    ProfilePhoto.find({ userId }).sort({ isPrimary: -1, createdAt: 1 }).lean(),
+    ProfileVerification.findOne({ userId }).sort({ createdAt: -1 }).lean(),
+    // 1. liked count: (logged profile did liked to other)
+    Like.countDocuments({ fromUserId: userId, status: { $ne: "withdrawn" } }),
+    // 2. liked count: other people like me
+    Like.countDocuments({ toUserId: userId, status: { $ne: "withdrawn" } }),
+    // 3. complement: logged profile : meant other people complement to me
+    Like.countDocuments({
+      toUserId: userId,
+      isComplement: true,
+      status: { $ne: "withdrawn" },
+    }),
+    // Complements received list (for complement text)
+    Like.find({
+      toUserId: userId,
+      isComplement: true,
+      status: { $ne: "withdrawn" },
+    })
+      .sort({ createdAt: -1 })
+      .limit(10)
+      .populate("fromUserId", "fullName isVerified lastActiveAt gender")
+      .lean(),
+    // Plain likes (without complement)
+    Like.countDocuments({
+      toUserId: userId,
+      isComplement: { $ne: true },
+      status: { $ne: "withdrawn" },
+    }),
+    // Passes count (logged profile passed on others)
+    Pass.countDocuments({ passerId: userId }),
+    // Active mutual matches
+    Match.countDocuments({ users: userId, status: "active" }),
+    // Visitors / profile views count
+    ProfileView.countDocuments({ profileOwnerId: userId }),
+  ]);
+
+  const latestComplement = complementsReceived[0] || null;
+  const complementText = latestComplement?.complementText || null;
+  const complementTexts = complementsReceived
+    .map((c) => c.complementText)
+    .filter(Boolean);
+
+  const dateOfBirth = profile?.dateOfBirth || null;
+  const heightCm = profile?.heightCm ?? null;
+  const ethnicity = profile?.ethnicity || [];
+  const nationality = profile?.nationality || [];
+  const grewUpIn = profile?.grewUpIn || [];
 
   return res.status(200).json(
     new ApiResponse(
       200,
       {
-        user: req.user,
-        profile,
+        user: userDoc || req.user,
+        profile: profile
+          ? {
+              ...profile,
+              dateOfBirth,
+              heightCm,
+              ethnicity,
+              nationality,
+              grewUpIn,
+              Ethnicity: ethnicity,
+              Nationality: nationality,
+              "Grew up in": grewUpIn,
+            }
+          : profile,
         education,
         profession,
         family,
         preference,
         photos,
         verification,
+        completeness: profile?.completeness || 0,
+
+        // Demographic and physical details
+        dateOfBirth,
+        heightCm,
+        ethnicity,
+        Ethnicity: ethnicity,
+        nationality,
+        Nationality: nationality,
+        grewUpIn,
+        "Grew up in": grewUpIn,
+
+        // Direct count properties as requested
+        likedCount,
+        likesSentCount: likedCount,
+        whoLikedMeCount,
+        likesReceivedCount: whoLikedMeCount,
+        complementCount,
+        complementsReceivedCount: complementCount,
+
+        // Complement text as requested
+        latestComplementText: complementText,
+        complements: complementsReceived.map((c) => ({
+          likeId: c._id,
+          complementText: c.complementText || null,
+          createdAt: c.createdAt,
+          fromUser: c.fromUserId || null,
+        })),
+
+        // Grouped counts / stats object
+        counts: {
+          likedCount,
+          likesSentCount: likedCount,
+          whoLikedMeCount,
+          likesReceivedCount: whoLikedMeCount,
+          complementCount,
+          complementsReceivedCount: complementCount,
+          complementText,
+          plainLikedMeCount,
+          passedCount,
+          matchesCount,
+          profileViewsCount,
+        },
       },
       profile ? "Your profile" : "No profile yet"
     )
   );
 });
 
+const getLoggedInUserProfile = getMyProfile;
+
 /**
- * PUT /api/v1/profile/me - creates it the first time, updates it after.
+ * PUT /api/v1/profile/me
+ * PATCH /api/v1/profile/me
  *
- * One endpoint rather than POST-then-PATCH: the mobile app's form is the same
- * screen either way, and a client that has to know whether a profile already
- * exists gets it wrong on a retry.
- *
- * Editing the written introduction of a published profile sends it back to the
- * queue. That is the one field a member can use to post a phone number after a
- * moderator has already approved them, and re-reading it is cheap.
+ * Update logged-in user profile.
+ * Supports updating user fields (fullName, phone) as well as all profile fields.
+ * Returns full updated profile data, completeness, and interaction metrics.
  */
 const upsertMyProfile = asyncHandler(async (req, res) => {
   const userId = req.user._id;
   const fields = pickProfileFields(req.body);
+
+  // Update user account details if provided in request body
+  const userUpdates = {};
+  if (req.body.fullName !== undefined && String(req.body.fullName).trim()) {
+    userUpdates.fullName = String(req.body.fullName).trim();
+  } else if (req.body.name !== undefined && String(req.body.name).trim()) {
+    userUpdates.fullName = String(req.body.name).trim();
+  }
+  if (req.body.phone !== undefined && String(req.body.phone).trim()) {
+    userUpdates.phone = String(req.body.phone).trim();
+  }
+  if (Object.keys(userUpdates).length > 0) {
+    await User.findByIdAndUpdate(userId, { $set: userUpdates });
+  }
+
   const existing = await Profile.findOne({ userId });
 
   if (!existing) {
@@ -228,25 +427,160 @@ const upsertMyProfile = asyncHandler(async (req, res) => {
       requeued = true;
     }
 
+    // Deep merge subdocuments so nested partial PATCH updates don't wipe existing keys (Fixes ISS-010 / ISS-011)
+    const subdocKeys = ["marriageIntentions", "aboutYou", "interests", "lifestyle", "location"];
+    for (const key of subdocKeys) {
+      if (fields[key] && typeof fields[key] === "object" && !Array.isArray(fields[key])) {
+        const existingVal = existing[key] ? (existing[key].toObject ? existing[key].toObject() : existing[key]) : {};
+        fields[key] = { ...existingVal, ...fields[key] };
+      }
+    }
+
     existing.set(fields);
     await existing.save();
   }
 
   const completeness = await refreshCompleteness(userId);
-  const profile = await Profile.findOne({ userId });
+
+  // Fetch updated user and all profile sections in parallel
+  const [
+    userDoc,
+    profile,
+    education,
+    profession,
+    family,
+    preference,
+    photos,
+    verification,
+    likedCount,
+    whoLikedMeCount,
+    complementCount,
+    complementsReceived,
+    plainLikedMeCount,
+    passedCount,
+    matchesCount,
+    profileViewsCount,
+  ] = await Promise.all([
+    User.findById(userId).select("-password").lean(),
+    Profile.findOne({ userId }).lean(),
+    Education.find({ userId }).sort({ yearOfPassing: -1 }).lean(),
+    Profession.find({ userId }).sort({ isCurrent: -1, fromYear: -1 }).lean(),
+    Family.findOne({ userId }).lean(),
+    PartnerPreference.findOne({ userId }).lean(),
+    ProfilePhoto.find({ userId }).sort({ isPrimary: -1, createdAt: 1 }).lean(),
+    ProfileVerification.findOne({ userId }).sort({ createdAt: -1 }).lean(),
+    Like.countDocuments({ fromUserId: userId, status: { $ne: "withdrawn" } }),
+    Like.countDocuments({ toUserId: userId, status: { $ne: "withdrawn" } }),
+    Like.countDocuments({
+      toUserId: userId,
+      isComplement: true,
+      status: { $ne: "withdrawn" },
+    }),
+    Like.find({
+      toUserId: userId,
+      isComplement: true,
+      status: { $ne: "withdrawn" },
+    })
+      .sort({ createdAt: -1 })
+      .limit(10)
+      .populate("fromUserId", "fullName isVerified lastActiveAt gender")
+      .lean(),
+    Like.countDocuments({
+      toUserId: userId,
+      isComplement: { $ne: true },
+      status: { $ne: "withdrawn" },
+    }),
+    Pass.countDocuments({ passerId: userId }),
+    Match.countDocuments({ users: userId, status: "active" }),
+    ProfileView.countDocuments({ profileOwnerId: userId }),
+  ]);
+
+  const latestComplement = complementsReceived[0] || null;
+  const complementText = latestComplement?.complementText || null;
+  const complementTexts = complementsReceived
+    .map((c) => c.complementText)
+    .filter(Boolean);
+
+  const dateOfBirth = profile?.dateOfBirth || null;
+  const heightCm = profile?.heightCm ?? null;
+  const ethnicity = profile?.ethnicity || [];
+  const nationality = profile?.nationality || [];
+  const grewUpIn = profile?.grewUpIn || [];
 
   return res.status(existing ? 200 : 201).json(
     new ApiResponse(
       existing ? 200 : 201,
-      { profile, completeness },
+      {
+        user: userDoc || req.user,
+        profile: profile
+          ? {
+              ...profile,
+              dateOfBirth,
+              heightCm,
+              ethnicity,
+              nationality,
+              grewUpIn,
+              Ethnicity: ethnicity,
+              Nationality: nationality,
+              "Grew up in": grewUpIn,
+            }
+          : profile,
+        completeness,
+        education,
+        profession,
+        family,
+        preference,
+        photos,
+        verification,
+
+        // Demographic and physical details
+        dateOfBirth,
+        heightCm,
+        ethnicity,
+        Ethnicity: ethnicity,
+        nationality,
+        Nationality: nationality,
+        grewUpIn,
+        "Grew up in": grewUpIn,
+        likedCount,
+        likesSentCount: likedCount,
+        whoLikedMeCount,
+        likesReceivedCount: whoLikedMeCount,
+        complementCount,
+        complementsReceivedCount: complementCount,
+        complementText,
+        latestComplementText: complementText,
+        complementTexts,
+        complements: complementsReceived.map((c) => ({
+          likeId: c._id,
+          complementText: c.complementText || null,
+          createdAt: c.createdAt,
+          fromUser: c.fromUserId || null,
+        })),
+        counts: {
+          likedCount,
+          likesSentCount: likedCount,
+          whoLikedMeCount,
+          likesReceivedCount: whoLikedMeCount,
+          complementCount,
+          complementsReceivedCount: complementCount,
+          complementText,
+          plainLikedMeCount,
+          passedCount,
+          matchesCount,
+          profileViewsCount,
+        },
+      },
       requeued
         ? "Saved. Your introduction changed, so it goes back for review"
         : existing
-          ? "Profile updated"
+          ? "Profile updated successfully"
           : "Profile created, it will appear once a moderator approves it"
     )
   );
 });
+
+const updateMyProfile = upsertMyProfile;
 
 /**
  * PATCH /api/v1/profile/me/discoverable - the member's own pause switch.
@@ -468,7 +802,7 @@ const uploadPhoto = asyncHandler(async (req, res) => {
   const count = await ProfilePhoto.countDocuments({ userId: req.user._id });
   if (count >= MAX_PHOTOS) {
     // The file is already on disk by the time we get here, so it has to go.
-    await fs.unlink(req.file.path).catch(() => {});
+    await fs.unlink(req.file.path).catch(() => { });
     throw new ApiError(409, `You can keep at most ${MAX_PHOTOS} photos`);
   }
 
@@ -527,6 +861,14 @@ const setPhotoVisibility = asyncHandler(async (req, res) => {
  * one leaves at worst an orphan file nobody can reach.
  */
 const removePhoto = asyncHandler(async (req, res) => {
+  const profile = await Profile.findOne({ userId: req.user._id }).lean();
+  if (profile && (profile.isOnboardingCompleted || profile.profileStatus === "published")) {
+    const totalPhotos = await ProfilePhoto.countDocuments({ userId: req.user._id });
+    if (totalPhotos <= 3) {
+      throw new ApiError(400, "Published profiles must keep at least 3 photos", [], "MINIMUM_PHOTOS_REQUIRED");
+    }
+  }
+
   const photo = await ProfilePhoto.findOneAndDelete({
     _id: req.params.id,
     userId: req.user._id,
@@ -537,7 +879,7 @@ const removePhoto = asyncHandler(async (req, res) => {
   if (photo.storageKey) {
     await fs
       .unlink(path.join(process.cwd(), UPLOAD_DIR, photo.storageKey))
-      .catch(() => {});
+      .catch(() => { });
   }
 
   // Deleting the primary must not leave a member with photos and no picture.
@@ -571,7 +913,7 @@ const submitVerification = asyncHandler(async (req, res) => {
   const documentType = String(req.body?.documentType || "").trim();
 
   const refuse = async (status, message) => {
-    await fs.unlink(req.file.path).catch(() => {});
+    await fs.unlink(req.file.path).catch(() => { });
     throw new ApiError(status, message);
   };
 
@@ -626,7 +968,9 @@ const getMyVerification = asyncHandler(async (req, res) => {
 
 export {
   getMyProfile,
+  getLoggedInUserProfile,
   upsertMyProfile,
+  updateMyProfile,
   setDiscoverable,
   listEducation,
   addEducation,

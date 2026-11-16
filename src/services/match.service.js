@@ -33,11 +33,9 @@ export const ensureMatch = async (one, two) => {
   const match = await Match.findOneAndUpdate(
     { userA: ordered.userA, userB: ordered.userB },
     {
-      // userA/userB come from the filter on an insert, so repeating them here
-      // would be two writers for one path
-      $setOnInsert: { users: ordered.users, matchedAt: new Date() },
+      $setOnInsert: { matchedAt: new Date() },
       // A pair that matched, unmatched and matched again is the same row
-      $set: { status: "active" },
+      $set: { status: "active", users: ordered.users },
       $unset: { unmatchedBy: 1, unmatchedAt: 1 },
     },
     { new: true, upsert: true, setDefaultsOnInsert: true }

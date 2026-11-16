@@ -59,6 +59,7 @@ const errorHandler = (err, req, res, next) => {
     statusCode,
     success: false,
     message,
+    ...(err.code ? { code: err.code } : {}),
     errors,
   });
 };
