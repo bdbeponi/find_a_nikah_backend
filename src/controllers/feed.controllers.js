@@ -140,7 +140,7 @@ const enrichPosts = async (posts, viewerId) => {
       id: pid,
       author,
       topic: {
-        id: String(topicObj?._id || post.topicId),
+        id: topicObj?._id || post.topicId ? String(topicObj?._id || post.topicId) : null,
         name: topicObj?.name || "General",
       },
       body: post.body,
@@ -475,16 +475,19 @@ export const listCommentReplies = asyncHandler(async (req, res) => {
 export const createPost = asyncHandler(async (req, res) => {
   const { topicId, body } = req.body;
 
-  if (!topicId || !mongoose.isValidObjectId(topicId)) {
-    throw new ApiError(400, "Valid topicId is required", [], "VALIDATION_FAILED");
-  }
-
-  const topic = await FeedTopic.findById(topicId);
-  if (!topic || !topic.isActive) {
-    throw new ApiError(404, "Topic not found", [], "TOPIC_NOT_FOUND");
-  }
-  if (!topic.canPost) {
-    throw new ApiError(403, "Posting to this topic is restricted", [], "NOT_ALLOWED");
+  // topicId is optional; when sent it must still be a real, postable topic
+  let topic = null;
+  if (topicId) {
+    if (!mongoose.isValidObjectId(topicId)) {
+      throw new ApiError(400, "Valid topicId is required", [], "VALIDATION_FAILED");
+    }
+    topic = await FeedTopic.findById(topicId);
+    if (!topic || !topic.isActive) {
+      throw new ApiError(404, "Topic not found", [], "TOPIC_NOT_FOUND");
+    }
+    if (!topic.canPost) {
+      throw new ApiError(403, "Posting to this topic is restricted", [], "NOT_ALLOWED");
+    }
   }
 
   const cleanBody = String(body || "").trim();
@@ -507,7 +510,7 @@ export const createPost = asyncHandler(async (req, res) => {
 
   const post = await FeedPost.create({
     authorId: req.user._id,
-    topicId: topic._id,
+    topicId: topic?._id ?? null,
     body: cleanBody,
   });
   await post.populate("topicId", "name slug");

@@ -14,6 +14,8 @@ import { ProfileView } from "../models/profileView.model.js";
 import { Like } from "../models/like.model.js";
 import { Pass } from "../models/pass.model.js";
 import { Match } from "../models/match.model.js";
+import { Conversation } from "../models/conversation.model.js";
+import { Subscription } from "../models/subscription.model.js";
 import { getBlockedUserIds } from "../services/block.service.js";
 import { getEntitlements } from "../services/entitlement.service.js";
 import {
@@ -1224,6 +1226,114 @@ const getNearYou = asyncHandler(async (req, res) => {
   );
 });
 
+/**
+ * FEED 7: GET /api/v1/profiles/feed/currently-available
+ * Members with at least one free chat slot, nearest first, then farther out.
+ * Slot rule matches chat.controllers.js: active = not archived by them,
+ * limit = 10 (Gold) or 5. No radius cutoff: distance only orders the list.
+ * Who may actually chat with them is a later step; this only lists.
+ */
+const getCurrentlyAvailable = asyncHandler(async (req, res) => {
+  const { page, limit, skip } = getPagination(req.query);
+  const hidden = await hiddenFrom(req.user._id);
+
+  const [viewerUser, myProfile] = await Promise.all([
+    User.findById(req.user._id).select("gender").lean(),
+    Profile.findOne({ userId: req.user._id }).lean(),
+  ]);
+  const viewerGender = req.user.gender || viewerUser?.gender || myProfile?.gender || "male";
+  const targetGender = viewerGender === "male" ? "female" : "male";
+
+  let viewerCoords = null;
+  if (req.query.latitude !== undefined && req.query.longitude !== undefined) {
+    const [lat, lon] = parseCoords({ latitude: req.query.latitude, longitude: req.query.longitude });
+    if (lat !== null && lon !== null) viewerCoords = [lat, lon];
+  }
+  if (!viewerCoords && myProfile?.location) {
+    const c = parseCoords(myProfile.location);
+    if (c[0] !== null && c[1] !== null) viewerCoords = c;
+  }
+
+  // Already passed, or already chatting with: nothing new to offer
+  const [passedIds, myConvos] = await Promise.all([
+    Pass.find({ passerId: req.user._id }).distinct("passedUserId"),
+    Conversation.find({ participants: req.user._id }).select("participants").lean(),
+  ]);
+  const chattingIds = myConvos.flatMap((c) => c.participants.map(String));
+  const exclude = [...new Set([...hidden, ...passedIds.map(String), ...chattingIds])];
+
+  const activeSince = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
+  const users = await User.find({
+    gender: targetGender,
+    accountStatus: ACCOUNT_STATUS.ACTIVE,
+    lastActiveAt: { $gte: activeSince },
+    _id: { $nin: exclude },
+  })
+    .select("_id lastActiveAt")
+    .lean();
+
+  const profileFilter = {
+    userId: { $in: users.map((u) => u._id) },
+    profileStatus: PROFILE_STATUS.PUBLISHED,
+    isDiscoverable: true,
+  };
+  if (myProfile?.religion) profileFilter.religion = myProfile.religion;
+  const candidates = users.length ? await Profile.find(profileFilter).lean() : [];
+
+  // Free-slot check: one aggregate for counts, one query for Gold members
+  const ids = candidates.map((p) => p.userId);
+  const [counts, gold] = ids.length
+    ? await Promise.all([
+        Conversation.aggregate([
+          { $match: { participants: { $in: ids } } },
+          { $unwind: "$participants" },
+          { $match: { participants: { $in: ids } } },
+          { $match: { $expr: { $not: [{ $in: ["$participants", "$archivedBy"] }] } } },
+          { $group: { _id: "$participants", n: { $sum: 1 } } },
+        ]),
+        Subscription.find({ userId: { $in: ids }, status: "active", endsAt: { $gt: new Date() } }).distinct("userId"),
+      ])
+    : [[], []];
+  const used = new Map(counts.map((c) => [String(c._id), c.n]));
+  const goldSet = new Set(gold.map(String));
+  const lastActive = new Map(users.map((u) => [String(u._id), u.lastActiveAt]));
+
+  const available = candidates
+    .filter((p) => (used.get(String(p.userId)) || 0) < (goldSet.has(String(p.userId)) ? 10 : 5))
+    .map((p) => {
+      const c = p.location ? parseCoords(p.location) : [null, null];
+      const distanceKm =
+        viewerCoords && c[0] !== null && c[1] !== null ? calculateDistanceKm(viewerCoords, c) : null;
+      return { profile: p, distanceKm, lastActiveAt: lastActive.get(String(p.userId)) };
+    })
+    // Nearest first; unknown distance last; ties by most recently active
+    .sort((a, b) => {
+      if (a.distanceKm !== b.distanceKm) {
+        if (a.distanceKm === null) return 1;
+        if (b.distanceKm === null) return -1;
+        return a.distanceKm - b.distanceKm;
+      }
+      return new Date(b.lastActiveAt || 0) - new Date(a.lastActiveAt || 0);
+    });
+
+  const pageRows = available.slice(skip, skip + limit);
+  const cards = await toCards(pageRows.map((r) => r.profile));
+  const distById = new Map(pageRows.map((r) => [String(r.profile.userId), r.distanceKm]));
+
+  return res.status(200).json(
+    new ApiResponse(
+      200,
+      {
+        profiles: cards.map((c) => ({ ...c, distanceKm: distById.get(String(c.userId)) ?? null })),
+        pagination: buildPaginationMeta({ page, limit, totalCount: available.length }),
+        tag: "Currently Available",
+        viewerCoordinates: viewerCoords ? { latitude: viewerCoords[0], longitude: viewerCoords[1] } : null,
+      },
+      "Currently available"
+    )
+  );
+});
+
 export {
   searchProfiles,
   getRecommendations,
@@ -1238,5 +1348,6 @@ export {
   getVisitedYou,
   getJustJoined,
   getNearYou,
+  getCurrentlyAvailable,
   getBatchProfiles,
 };

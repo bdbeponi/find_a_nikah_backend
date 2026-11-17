@@ -11,7 +11,7 @@ const feedPostSchema = new Schema(
     topicId: {
       type: Schema.Types.ObjectId,
       ref: "FeedTopic",
-      required: true,
+      default: null, // optional: topics are not used for anything yet
       index: true,
     },
     body: {

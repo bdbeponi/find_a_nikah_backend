@@ -14,6 +14,7 @@ import {
   getVisitedYou,
   getJustJoined,
   getNearYou,
+  getCurrentlyAvailable,
   getBatchProfiles,
 } from "../controllers/discovery.controllers.js";
 import {
@@ -44,6 +45,7 @@ router.route("/feed/live").get(getLiveUsers);
 router.route("/feed/visited-you").get(getVisitedYou);
 router.route("/feed/just-joined").get(getJustJoined);
 router.route("/feed/near-you").get(getNearYou);
+router.route("/feed/currently-available").get(getCurrentlyAvailable);
 
 // Before /:userId, or "me" is read as an id and answers 404 for everyone
 router.route("/me").get(getMyProfile).put(upsertMyProfile).patch(upsertMyProfile);

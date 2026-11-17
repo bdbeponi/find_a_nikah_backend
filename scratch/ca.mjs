@@ -1,0 +1,10 @@
+import "dotenv/config";
+import mongoose from "mongoose";
+import { signAccessToken } from "../src/utils/jwt.js";
+import { User } from "../src/models/user.model.js";
+await mongoose.connect(process.env.MONGODB_URI || "mongodb://localhost:27017/find_a_nikah");
+const u = await User.findById("6afbddab7817d1be1929715c");
+const t = signAccessToken(u);
+const r = await fetch("http://localhost:8007/api/v1/profiles/feed/currently-available?latitude=23.8&longitude=90.4", {headers:{Authorization:"Bearer "+t}});
+console.log(r.status, (await r.text()).slice(0,600));
+process.exit(0);
