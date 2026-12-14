@@ -13,6 +13,9 @@ export const ROLES = {
 
 export const ADMIN_ROLES = [ROLES.SUPER_ADMIN, ROLES.ADMIN, ROLES.MODERATOR];
 
+// Who can see and answer support tickets. "support" is not in ROLES; it stays for any older account that has it.
+export const SUPPORT_STAFF_ROLES = [...ADMIN_ROLES, "support"];
+
 // Every match, search filter and photo visibility rule keys off this, so it
 // lives here rather than inline in the user schema.
 export const GENDERS = ["male", "female"];

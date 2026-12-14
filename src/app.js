@@ -26,6 +26,7 @@ import {
 } from "./routes/interaction.routes.js";
 import { conversationRouter, messageRouter, meRouter } from "./routes/chat.routes.js";
 import feedRouter from "./routes/feed.routes.js";
+import pageRouter from "./routes/page.routes.js";
 import notificationRouter from "./routes/notification.routes.js";
 import deviceRouter from "./routes/device.routes.js";
 import supportRouter from "./routes/support.routes.js";
@@ -113,7 +114,11 @@ app.use(
 // Uploaded images are served from disk, never stored in MongoDB
 app.use(
   "/public/upload",
-  express.static(path.join(__dirname, "../public/upload"), { maxAge: "7d" })
+  express.static(path.join(__dirname, "../public/upload"), {
+    maxAge: "7d",
+    // Never let a browser second-guess the type of an uploaded file
+    setHeaders: (res) => res.setHeader("X-Content-Type-Options", "nosniff"),
+  })
 );
 
 app.get("/", (req, res) => {
@@ -173,6 +178,7 @@ app.use("/api/v1/support", supportRouter);
 app.use("/api/v1/devices", deviceRouter);
 app.use("/api/v1/me", meRouter);
 app.use("/api/v1/feed", feedRouter);
+app.use("/api/v1/pages", pageRouter);
 
 // Android App Links & iOS Universal Links (BE-9)
 app.get("/.well-known/assetlinks.json", (req, res) => {

@@ -10,6 +10,7 @@ import { Report } from "../models/report.model.js";
 import { ProfileVerification } from "../models/profileVerification.model.js";
 import { ProfilePhoto } from "../models/profilePhoto.model.js";
 import { Payment } from "../models/payment.model.js";
+import { SupportTicket } from "../models/supportTicket.model.js";
 import { Subscription } from "../models/subscription.model.js";
 import { Block } from "../models/block.model.js";
 import { RefreshToken } from "../models/refreshToken.model.js";
@@ -115,12 +116,14 @@ const getDashboard = asyncHandler(async (req, res) => {
    * Run together rather than in sequence: they are independent, and four
    * awaits in a row makes the dashboard four round trips slower for no reason.
    */
-  const [pendingProfiles, openReports, pendingVerifications, pendingPhotos, revenue] =
+  const [pendingProfiles, openReports, pendingVerifications, pendingPhotos, openTickets, revenue] =
     await Promise.all([
       Profile.countDocuments({ profileStatus: PROFILE_STATUS.PENDING }),
       Report.countDocuments({ status: "open" }),
       ProfileVerification.countDocuments({ status: "pending" }),
       ProfilePhoto.countDocuments({ isApproved: false, rejectionReason: { $exists: false } }),
+      // "open" = new, or the member wrote back; waiting on support
+      SupportTicket.countDocuments({ status: "open" }),
       // Money taken, all time. In minor units, like everything else - see the
       // note on the plan schema.
       Payment.aggregate([
@@ -135,7 +138,7 @@ const getDashboard = asyncHandler(async (req, res) => {
       {
         ...summary,
         unverifiedMembers: summary.total - summary.verified,
-        queues: { pendingProfiles, openReports, pendingVerifications, pendingPhotos },
+        queues: { pendingProfiles, openReports, pendingVerifications, pendingPhotos, openTickets },
         revenueMinor: revenue[0]?.amountMinor || 0,
       },
       "Dashboard summary"

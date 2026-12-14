@@ -48,3 +48,7 @@ export { Payment } from "./payment.model.js";
 export { OtpVerification } from "./otpVerification.model.js";
 export { RefreshToken } from "./refreshToken.model.js";
 export { AuditLog } from "./auditLog.model.js";
+
+// Website content
+export { Page } from "./page.model.js";
+export { ContactMessage } from "./contactMessage.model.js";

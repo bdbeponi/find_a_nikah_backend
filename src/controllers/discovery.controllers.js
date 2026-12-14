@@ -1,4 +1,6 @@
 import mongoose from "mongoose";
+import path from "path";
+import sharp from "sharp";
 import { asyncHandler } from "../utils/asyncHandler.js";
 import { ApiError } from "../utils/apiError.js";
 import { ApiResponse } from "../utils/apiResponse.js";
@@ -85,6 +87,67 @@ export const buildPublicProfile = ({
 };
 
 /** The card shape for a list. One query for the photos, not one per row. */
+/* ------------------------------------------------- public website showcase */
+
+// A 16px-wide copy of the photo: blurred on the page, and too small to ever be
+// sharpened back. The real photo URL never leaves the server for a visitor.
+const tinyPhoto = async (url) => {
+  if (!url || /^https?:/i.test(url)) return null; // ponytail: local uploads only; fetch remote ones when photos move to a bucket
+  const file = path.join(process.cwd(), url.replace(/^\/+/, ""));
+  if (!file.startsWith(path.join(process.cwd(), "public", "upload"))) return null;
+  try {
+    const buf = await sharp(file).resize(16).jpeg({ quality: 60 }).toBuffer();
+    return `data:image/jpeg;base64,${buf.toString("base64")}`;
+  } catch {
+    return null;
+  }
+};
+
+const FEATURED_TTL_MS = 10 * 60 * 1000;
+const featuredCache = new Map(); // gender -> { at, data }; ponytail: per-process, fine for one server
+
+/**
+ * GET /api/v1/pages/featured-profiles?gender=female|male - no account needed.
+ * Up to 10 published, discoverable, active members: verified and most complete
+ * first. Only a profile code, age, city, profession and a blurred thumbnail;
+ * never the name or the real photo.
+ */
+export const getFeaturedProfiles = asyncHandler(async (req, res) => {
+  const gender = req.query.gender === "male" ? "male" : "female";
+  const hit = featuredCache.get(gender);
+  if (hit && Date.now() - hit.at < FEATURED_TTL_MS) {
+    return res.status(200).json(new ApiResponse(200, hit.data, "Featured profiles"));
+  }
+
+  const activeIds = await User.find({ gender, accountStatus: ACCOUNT_STATUS.ACTIVE }).distinct("_id");
+  const profiles = await Profile.find({
+    userId: { $in: activeIds },
+    gender,
+    profileStatus: PROFILE_STATUS.PUBLISHED,
+    isDiscoverable: true,
+  })
+    .sort({ completeness: -1, publishedAt: -1 })
+    .limit(10)
+    .lean();
+
+  const cards = await toCards(profiles);
+  const data = await Promise.all(
+    cards.map(async (card) => ({
+      userId: card.userId,
+      code: `SD${String(card.userId).slice(-6).toUpperCase()}`,
+      age: card.age,
+      city: card.city,
+      professionTitle: card.professionTitle,
+      isIdVerified: card.isIdVerified,
+      photo: await tinyPhoto(card.photoUrl),
+    }))
+  );
+  data.sort((a, b) => Number(b.isIdVerified) - Number(a.isIdVerified));
+
+  featuredCache.set(gender, { at: Date.now(), data });
+  return res.status(200).json(new ApiResponse(200, data, "Featured profiles"));
+});
+
 export const toCards = async (profiles) => {
   if (!profiles.length) return [];
 
@@ -169,16 +232,46 @@ const searchProfiles = asyncHandler(async (req, res) => {
     }).distinct("_id");
   }
 
+  // maxDistanceKm: from ?latitude&longitude if sent, else the searcher's saved location.
+  // Locations are stored as { latitude, longitude } objects, which Mongo's geo operators can't
+  // use, so distances are worked out here and turned into an id list.
+  // ponytail: reads the location of every profile that passes the other filters; move location to
+  // GeoJSON [lng, lat] and use $geoWithin if the member count makes this slow.
+  const maxKm = Number(req.query.maxDistanceKm);
+  let distances = null;
+  if (Number.isFinite(maxKm) && maxKm > 0) {
+    const from =
+      req.query.latitude !== undefined && req.query.longitude !== undefined
+        ? { latitude: Number(req.query.latitude), longitude: Number(req.query.longitude) }
+        : (await Profile.findOne({ userId: req.user._id }).select("location").lean())?.location?.coordinates;
+    const [lat, lng] = parseCoords(from);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
+      throw new ApiError(400, "Add your location to search by distance", [], "NO_LOCATION");
+    }
+    const candidates = await Profile.find(filter).select("userId location").lean();
+    distances = new Map();
+    for (const p of candidates) {
+      const km = calculateDistanceKm({ latitude: lat, longitude: lng }, p.location?.coordinates);
+      if (km !== null && km <= Math.min(maxKm, 20000)) distances.set(String(p.userId), km);
+    }
+    const ids = [...distances.keys()];
+    // Keep any id list already set (verifiedOnly): only ids in both survive
+    filter.userId.$in = filter.userId.$in ? filter.userId.$in.filter((id) => distances.has(String(id))) : ids;
+  }
+
   const [profiles, totalCount] = await Promise.all([
     Profile.find(filter).sort(pickSort(req.query.sort)).skip(skip).limit(limit).lean(),
     Profile.countDocuments(filter),
   ]);
 
+  const cards = await toCards(profiles);
+  if (distances) for (const c of cards) c.distanceKm = Math.round(distances.get(String(c.userId)) ?? 0);
+
   return res.status(200).json(
     new ApiResponse(
       200,
       {
-        profiles: await toCards(profiles),
+        profiles: cards,
         pagination: buildPaginationMeta({ page, limit, totalCount }),
       },
       "Search results"
@@ -534,7 +627,8 @@ const getBatchProfiles = asyncHandler(async (req, res) => {
       faith: p.faith || [],
       city: p.city || null,
       country: p.country || "Bangladesh",
-      location: p.location || null,
+      // Never another member's exact coordinates: only how far away they are
+      distanceKm: (() => { const km = calculateDistanceKm(viewerCoords, p.location?.coordinates); return km === null ? null : Math.round(km); })(),
       aboutMe: p.aboutMe || "",
       marriageIntentions: p.marriageIntentions || {},
       aboutYou: p.aboutYou || {},
@@ -1154,7 +1248,11 @@ const getNearYou = asyncHandler(async (req, res) => {
 
       const distanceKm =
         viewerCoords && viewerCoords[0] !== null && hasCoords
-          ? calculateDistanceKm(viewerCoords, candidateCoords)
+          // As objects: calculateDistanceKm reads a bare [a, b] array as [lng, lat], and these hold [lat, lng]
+          ? calculateDistanceKm(
+              { latitude: viewerCoords[0], longitude: viewerCoords[1] },
+              { latitude: candidateCoords[0], longitude: candidateCoords[1] }
+            )
           : null;
 
       return {

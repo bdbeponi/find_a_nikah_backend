@@ -7,17 +7,18 @@ import { Like } from "../models/like.model.js";
 import { Match } from "../models/match.model.js";
 import { SupportTicket } from "../models/supportTicket.model.js";
 import { verifyAccessToken } from "../utils/jwt.js";
-import { ACCOUNT_STATUS } from "../constants.js";
+import { ACCOUNT_STATUS, SUPPORT_STAFF_ROLES } from "../constants.js";
 import { setIo, emitToUser, emitToRoom, isUserOnline } from "./emit.js";
 import { isBlockedBetween, getBlockedUserIds } from "../services/block.service.js";
-import { getEntitlements } from "../services/entitlement.service.js";
 import { notify } from "../services/notification.service.js";
 import { announceMatch, ensureMatch } from "../services/match.service.js";
 import { previewOf, formatReplyTo } from "../controllers/chat.controllers.js";
 
 const readToken = (socket) =>
   socket.handshake.auth?.token ||
-  socket.handshake.headers?.authorization?.replace("Bearer ", "");
+  socket.handshake.headers?.authorization?.replace("Bearer ", "") ||
+  // The website can't read its httpOnly cookie, so the browser's handshake carries it
+  socket.handshake.headers?.cookie?.match(/(?:^|;\s*)accessToken=([^;]+)/)?.[1];
 
 /**
  * Attaches a realtime layer to the HTTP server.
@@ -138,7 +139,7 @@ export const initSocket = (httpServer) => {
     broadcastPresence(socket.userId, true);
 
     // 3. Staff room for support agents and admins
-    if (socket.userRole === "admin" || socket.userRole === "support") {
+    if (SUPPORT_STAFF_ROLES.includes(socket.userRole)) {
       socket.join("admin_support_room");
     }
 
@@ -229,18 +230,12 @@ export const initSocket = (httpServer) => {
           return socket.emit("error", { message: "Cannot message this member" });
         }
 
-        // Check match active status & paid entitlement gate
+        // A conversation from a match stops when the match ends; others are open to all
         if (conversation.matchId) {
           const match = await Match.findById(conversation.matchId).select("status").lean();
           if (match && match.status !== "active") {
             if (typeof callback === "function") callback({ success: false, error: "This match has ended" });
             return socket.emit("error", { message: "This match has ended" });
-          }
-        } else {
-          const entitlements = await getEntitlements(socket.userId);
-          if (!entitlements.canMessageBeforeMatch) {
-            if (typeof callback === "function") callback({ success: false, error: "Upgrade to message before matching" });
-            return socket.emit("error", { message: "Upgrade to message before matching" });
           }
         }
 
@@ -781,27 +776,26 @@ export const initSocket = (httpServer) => {
     /**
      * Typing indicators (relays to the other participant only, with ack)
      */
+    // Typing is only relayed to the other member of a conversation the sender is in.
+    // Accepts a conversation id, or (older clients) just the other user's id.
+    const typingPeer = async (data) => {
+      const convId = typeof data === "string" ? data : data?.conversationId;
+      const target = data?.to || data?.toUserId || data?.targetUserId;
+      let filter = null;
+      if (convId && mongoose.isValidObjectId(convId)) filter = { _id: convId, participants: socket.userId };
+      else if (target && mongoose.isValidObjectId(target)) filter = { participants: { $all: [socket.userId, target], $size: 2 } };
+      if (!filter) return {};
+      const conversation = await Conversation.findOne(filter).select("participants").lean();
+      if (!conversation) return {};
+      return {
+        convId: String(conversation._id),
+        targetId: conversation.participants.find((p) => String(p) !== String(socket.userId)),
+      };
+    };
+
     socket.on("typing", async (data, callback) => {
       try {
-        const conversationId =
-          typeof data === "string" ? data : data?.conversationId;
-        const target = data?.to || data?.toUserId || data?.targetUserId;
-
-        let targetId = target;
-        let convId = conversationId;
-
-        if (convId && mongoose.isValidObjectId(convId)) {
-          const conversation = await Conversation.findOne({
-            _id: convId,
-            participants: socket.userId,
-          }).select("participants");
-
-          if (conversation) {
-            targetId = conversation.participants.find(
-              (p) => String(p) !== String(socket.userId)
-            );
-          }
-        }
+        const { targetId, convId } = await typingPeer(data);
 
         if (targetId && mongoose.isValidObjectId(targetId)) {
           if (!(await isBlockedBetween(socket.userId, targetId))) {
@@ -824,25 +818,7 @@ export const initSocket = (httpServer) => {
 
     socket.on("stop_typing", async (data, callback) => {
       try {
-        const conversationId =
-          typeof data === "string" ? data : data?.conversationId;
-        const target = data?.to || data?.toUserId || data?.targetUserId;
-
-        let targetId = target;
-        let convId = conversationId;
-
-        if (convId && mongoose.isValidObjectId(convId)) {
-          const conversation = await Conversation.findOne({
-            _id: convId,
-            participants: socket.userId,
-          }).select("participants");
-
-          if (conversation) {
-            targetId = conversation.participants.find(
-              (p) => String(p) !== String(socket.userId)
-            );
-          }
-        }
+        const { targetId, convId } = await typingPeer(data);
 
         if (targetId && mongoose.isValidObjectId(targetId)) {
           const payload = {
@@ -882,7 +858,7 @@ export const initSocket = (httpServer) => {
         }
 
         const isOwner = String(ticket.userId) === String(socket.userId);
-        const isAdmin = socket.userRole === "admin" || socket.userRole === "support";
+        const isAdmin = SUPPORT_STAFF_ROLES.includes(socket.userRole);
 
         if (!isOwner && !isAdmin) {
           if (typeof callback === "function") callback({ success: false, error: "Access denied" });
@@ -998,7 +974,7 @@ export const initSocket = (httpServer) => {
         }
 
         const isOwner = String(ticket.userId) === String(socket.userId);
-        const isAdmin = socket.userRole === "admin" || socket.userRole === "support";
+        const isAdmin = SUPPORT_STAFF_ROLES.includes(socket.userRole);
 
         if (!isOwner && !isAdmin) {
           if (typeof callback === "function") callback({ success: false, error: "Access denied" });
@@ -1086,7 +1062,7 @@ export const initSocket = (httpServer) => {
         }
 
         const isOwner = String(ticket.userId) === String(socket.userId);
-        const isAdmin = socket.userRole === "admin" || socket.userRole === "support";
+        const isAdmin = SUPPORT_STAFF_ROLES.includes(socket.userRole);
 
         if (!isOwner && !isAdmin) {
           if (typeof callback === "function") callback({ success: false, error: "Access denied" });

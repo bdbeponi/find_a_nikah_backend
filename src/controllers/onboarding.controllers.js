@@ -33,6 +33,13 @@ import {
 } from "../constants.js";
 import { computeCompleteness } from "./profile.controllers.js";
 
+/**
+ * Sign-up email and phone codes. Off for now (the owner's call, 2026-12): sign-up
+ * goes straight through without them. Set SIGNUP_OTP=on in .env to require them again.
+ * The web sign-up reads `otpRequired` from these responses, so nothing else changes.
+ */
+const signupOtpOn = () => process.env.SIGNUP_OTP === "on";
+
 const clientInfo = (req) => ({
   userAgent: req.headers["user-agent"]?.slice(0, 400),
   ip: req.ip,
@@ -134,13 +141,16 @@ export const sendEmailOtp = asyncHandler(async (req, res) => {
   if (existing) {
     throw new ApiError(409, "An account with this email already exists");
   }
+  if (!signupOtpOn()) {
+    return res.status(200).json(new ApiResponse(200, { otpRequired: false }, "Email accepted"));
+  }
 
   const code = await issueOtp(targetEmail, "email_verification");
   const delivered = await deliverOtp(targetEmail, code, "email_verification");
   const devCode = process.env.NODE_ENV === "production" ? null : delivered;
 
   return res.status(200).json(
-    new ApiResponse(200, { devCode }, "Verification code sent to your email")
+    new ApiResponse(200, { devCode, otpRequired: true }, "Verification code sent to your email")
   );
 });
 
@@ -631,6 +641,14 @@ export const saveOnboardingStep = asyncHandler(async (req, res) => {
         break;
       }
 
+      // Codes switched off: keep the number (unverified) and move past step 10
+      if (!signupOtpOn()) {
+        user.phone = requireString(payload.phone, "Phone");
+        user.onboardingStep = Math.max(user.onboardingStep || 1, 11);
+        await user.save({ validateBeforeSave: false });
+        return res.status(200).json(new ApiResponse(200, { otpRequired: false, phone: user.phone, currentStep: 9, nextStep: 11 }, "Phone number saved"));
+      }
+
       // Generate and return code in response (demo mode)
       const phone = requireString(payload.phone, "Phone");
       const code = await issueOtp(phone, "phone_verification");
@@ -645,6 +663,7 @@ export const saveOnboardingStep = asyncHandler(async (req, res) => {
             devCode,
             code: process.env.NODE_ENV === "production" ? undefined : code,
             phone,
+            otpRequired: true,
             currentStep: 9,
             nextStep: 10,
           },

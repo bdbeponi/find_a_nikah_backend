@@ -6,6 +6,8 @@ import { searchRegex } from "../utils/search.js";
 import { AuditLog } from "../models/auditLog.model.js";
 import { Profile } from "../models/profile.model.js";
 import { Report } from "../models/report.model.js";
+import { FeedPost } from "../models/feedPost.model.js";
+import { FeedComment } from "../models/feedComment.model.js";
 import { ProfileVerification } from "../models/profileVerification.model.js";
 import { Education } from "../models/education.model.js";
 import { Profession } from "../models/profession.model.js";
@@ -14,6 +16,7 @@ import { PartnerPreference } from "../models/partnerPreference.model.js";
 import { ProfilePhoto } from "../models/profilePhoto.model.js";
 import { User } from "../models/user.model.js";
 import { recordAudit } from "../services/audit.service.js";
+import { notify } from "../services/notification.service.js";
 import { revokeAllForUser } from "../services/auth.service.js";
 import {
   ACCOUNT_STATUS,
@@ -206,6 +209,22 @@ const listReports = asyncHandler(async (req, res) => {
     Report.countDocuments(filter),
   ]);
 
+  // A moderator can't judge a post or comment report by its id: attach the reported text.
+  // Two lookups per page (one per collection), so 20 reports never mean 20 queries.
+  const idsOf = (type) => reports.filter((r) => r.targetType === type && r.targetId).map((r) => r.targetId);
+  const [posts, comments] = await Promise.all([
+    FeedPost.find({ _id: { $in: idsOf("post") } }).select("body isDeleted isAutoHidden").lean(),
+    FeedComment.find({ _id: { $in: idsOf("comment") } }).select("body postId isDeleted").lean(),
+  ]);
+  const targets = new Map([...posts, ...comments].map((t) => [String(t._id), t]));
+  for (const r of reports) {
+    if (r.targetType !== "post" && r.targetType !== "comment") continue;
+    const t = targets.get(String(r.targetId));
+    r.target = t
+      ? { body: t.body, postId: t.postId || t._id, isDeleted: Boolean(t.isDeleted), isAutoHidden: Boolean(t.isAutoHidden) }
+      : null; // gone from the database
+  }
+
   return res.status(200).json(
     new ApiResponse(
       200,
@@ -330,6 +349,21 @@ const listVerifications = asyncHandler(async (req, res) => {
     ProfileVerification.countDocuments(filter),
   ]);
 
+  // The document is only useful next to the face on the profile: attach up to 3 of each member's
+  // photos (one query for the whole page), primary first.
+  const userIds = verifications.map((v) => v.userId?._id).filter(Boolean);
+  const photos = await ProfilePhoto.find({ userId: { $in: userIds } })
+    .sort({ isPrimary: -1, createdAt: 1 })
+    .select("userId url isApproved")
+    .lean();
+  const byUser = new Map();
+  for (const p of photos) {
+    const list = byUser.get(String(p.userId)) || [];
+    if (list.length < 3) list.push({ url: p.url, isApproved: p.isApproved });
+    byUser.set(String(p.userId), list);
+  }
+  for (const v of verifications) v.profilePhotos = byUser.get(String(v.userId?._id)) || [];
+
   return res.status(200).json(
     new ApiResponse(
       200,
@@ -394,6 +428,15 @@ const reviewVerification = asyncHandler(async (req, res) => {
     after: { status, isVerified: approved },
     note: request.rejectionReason,
     ip: req.ip,
+  });
+
+  // Tell the member (notify never throws)
+  await notify({
+    userId: request.userId,
+    type: approved ? "verification_approved" : "verification_rejected",
+    title: approved ? "You're verified" : "Verification not approved",
+    body: approved ? "Your profile now shows the verified tick." : request.rejectionReason,
+    data: { verificationId: request._id },
   });
 
   return res

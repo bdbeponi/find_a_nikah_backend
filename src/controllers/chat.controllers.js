@@ -17,6 +17,18 @@ import { UPLOAD_DIR, VISIBILITY } from "../constants.js";
 import { ProfilePhoto } from "../models/profilePhoto.model.js";
 import { Profile } from "../models/profile.model.js";
 import { escapeRegex } from "../utils/search.js";
+import fs from "fs";
+import path from "path";
+
+// Chat uploads are served as-is, so the stored extension decides the Content-Type: allowlist it
+// (an .html or .svg "image" would run script on the API's origin). Mimetype isn't checked because
+// mobile multipart often sends application/octet-stream.
+const CHAT_IMAGE_EXTS = [".jpg", ".jpeg", ".png", ".webp", ".gif", ".heic"];
+const CHAT_AUDIO_EXTS = [".m4a", ".aac", ".mp3", ".wav", ".ogg", ".oga", ".opus", ".webm", ".mp4", ".3gp", ".amr"];
+const rejectUpload = (file, message) => {
+  fs.unlink(file.path, () => {});
+  throw new ApiError(400, message);
+};
 
 // Long enough to tell one thread from another in a list, short enough that a
 // 5000-character message does not become a 5000-character row on the inbox.
@@ -217,9 +229,9 @@ const listConversations = asyncHandler(async (req, res) => {
 /**
  * POST /api/v1/conversations/:userId - open a thread with somebody.
  *
- * A match already has one, made with the match itself. This is the paid
- * "message first" route, and it is gated: without the entitlement, the only way
- * to a conversation is for both people to have said yes.
+ * A match already has one, made with the match itself. Any member may message
+ * any other without matching first (product decision); blocks and the active
+ * chat-slot limit still apply.
  */
 const openConversation = asyncHandler(async (req, res) => {
   const targetId = req.params.userId;
@@ -287,15 +299,6 @@ const openConversation = asyncHandler(async (req, res) => {
       [],
       "CHAT_LIMIT"
     );
-  }
-
-  if (!match) {
-    if (!entitlements.canMessageBeforeMatch) {
-      throw new ApiError(
-        403,
-        "You can message them once you have matched. Upgrade to message first."
-      );
-    }
   }
 
   const conversation = await Conversation.create({
@@ -584,6 +587,9 @@ const sendMessage = asyncHandler(async (req, res) => {
 
     if (isAudio) {
       messageType = "audio";
+      if (!CHAT_AUDIO_EXTS.includes(path.extname(req.file.originalname || "").toLowerCase())) {
+        rejectUpload(req.file, "Unsupported audio format");
+      }
       // Validate audio file size max 2MB
       if (req.file.size > 2 * 1024 * 1024) {
         throw new ApiError(400, "Audio file must be 2MB or smaller");
@@ -591,6 +597,9 @@ const sendMessage = asyncHandler(async (req, res) => {
       durationSeconds = Math.min(120, Math.max(1, parseInt(req.body?.durationSeconds, 10) || 1));
     } else {
       messageType = "image";
+      if (!CHAT_IMAGE_EXTS.includes(path.extname(req.file.originalname || "").toLowerCase()) || req.file.size > 10 * 1024 * 1024) {
+        rejectUpload(req.file, "Send a JPG, PNG, WebP or GIF image up to 10MB");
+      }
     }
   } else if (req.body?.messageType === "audio") {
     messageType = "audio";

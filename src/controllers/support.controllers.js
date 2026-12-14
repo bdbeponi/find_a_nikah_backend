@@ -1,5 +1,6 @@
 import mongoose from "mongoose";
 import { asyncHandler } from "../utils/asyncHandler.js";
+import { SUPPORT_STAFF_ROLES } from "../constants.js";
 import { ApiError } from "../utils/apiError.js";
 import { ApiResponse } from "../utils/apiResponse.js";
 import { SupportTicket } from "../models/supportTicket.model.js";
@@ -120,7 +121,7 @@ const getTicketById = asyncHandler(async (req, res) => {
   }
 
   const isOwner = String(ticket.userId?._id || ticket.userId) === String(req.user._id);
-  const isAdmin = req.user.role === "admin" || req.user.role === "support";
+  const isAdmin = SUPPORT_STAFF_ROLES.includes(req.user.role);
 
   if (!isOwner && !isAdmin) {
     throw new ApiError(403, "You do not have access to this ticket");
@@ -154,7 +155,7 @@ const addTicketMessage = asyncHandler(async (req, res) => {
   }
 
   const isOwner = String(ticket.userId) === String(req.user._id);
-  const isAdmin = req.user.role === "admin" || req.user.role === "support";
+  const isAdmin = SUPPORT_STAFF_ROLES.includes(req.user.role);
 
   if (!isOwner && !isAdmin) {
     throw new ApiError(403, "You do not have access to this ticket");
@@ -236,7 +237,7 @@ const updateTicketStatus = asyncHandler(async (req, res) => {
   }
 
   const isOwner = String(ticket.userId) === String(req.user._id);
-  const isAdmin = req.user.role === "admin" || req.user.role === "support";
+  const isAdmin = SUPPORT_STAFF_ROLES.includes(req.user.role);
 
   if (!isOwner && !isAdmin) {
     throw new ApiError(403, "Access denied");
@@ -265,7 +266,7 @@ const updateTicketStatus = asyncHandler(async (req, res) => {
  * Admin/Support agent view of all tickets
  */
 const adminListTickets = asyncHandler(async (req, res) => {
-  if (req.user.role !== "admin" && req.user.role !== "support") {
+  if (!SUPPORT_STAFF_ROLES.includes(req.user.role)) {
     throw new ApiError(403, "Access restricted to support staff");
   }
 

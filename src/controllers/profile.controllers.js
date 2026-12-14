@@ -19,7 +19,6 @@ import { ProfileView } from "../models/profileView.model.js";
 import {
   MAX_AGE,
   MIN_AGE,
-  PROFILE_STATUS,
   UPLOAD_DIR,
   VERIFICATION_DOC_TYPES,
 } from "../constants.js";
@@ -393,6 +392,12 @@ const upsertMyProfile = asyncHandler(async (req, res) => {
     await User.findByIdAndUpdate(userId, { $set: userUpdates });
   }
 
+  // { location: null } removes the saved location. Done before the profile is loaded, because the
+  // update below deep-merges subdocuments and can't express "remove".
+  if (req.body.location === null) {
+    await Profile.updateOne({ userId }, { $unset: { location: 1 } });
+  }
+
   const existing = await Profile.findOne({ userId });
 
   if (!existing) {
@@ -408,7 +413,6 @@ const upsertMyProfile = asyncHandler(async (req, res) => {
     if (problem) throw new ApiError(400, problem);
   }
 
-  let requeued = false;
 
   if (!existing) {
     await Profile.create({
@@ -418,14 +422,8 @@ const upsertMyProfile = asyncHandler(async (req, res) => {
       gender: req.user.gender,
     });
   } else {
-    const aboutChanged =
-      fields.aboutMe !== undefined &&
-      String(fields.aboutMe).trim() !== String(existing.aboutMe || "").trim();
-
-    if (aboutChanged && existing.profileStatus === PROFILE_STATUS.PUBLISHED) {
-      fields.profileStatus = PROFILE_STATUS.PENDING;
-      requeued = true;
-    }
+    // Editing "About me" no longer sends a published profile back for review (owner's decision).
+    // Reports are how bad text gets caught now.
 
     // Deep merge subdocuments so nested partial PATCH updates don't wipe existing keys (Fixes ISS-010 / ISS-011)
     const subdocKeys = ["marriageIntentions", "aboutYou", "interests", "lifestyle", "location"];
@@ -571,9 +569,7 @@ const upsertMyProfile = asyncHandler(async (req, res) => {
           profileViewsCount,
         },
       },
-      requeued
-        ? "Saved. Your introduction changed, so it goes back for review"
-        : existing
+      existing
           ? "Profile updated successfully"
           : "Profile created, it will appear once a moderator approves it"
     )
@@ -811,6 +807,9 @@ const uploadPhoto = asyncHandler(async (req, res) => {
     url: `${UPLOAD_DIR}/${req.file.filename}`,
     storageKey: req.file.filename,
     sizeBytes: req.file.size,
+    // Live straight away (owner's decision): no review queue for photos. Members can report a
+    // profile, and staff can still reject a photo from Photo review.
+    isApproved: true,
     // The first one is the primary, otherwise a new member has photos and no
     // picture on their card.
     isPrimary: count === 0,
@@ -821,7 +820,7 @@ const uploadPhoto = asyncHandler(async (req, res) => {
 
   return res
     .status(201)
-    .json(new ApiResponse(201, photo, "Uploaded, waiting for review"));
+    .json(new ApiResponse(201, photo, "Photo uploaded"));
 });
 
 /** PATCH /api/v1/profile/me/photos/:id/primary */

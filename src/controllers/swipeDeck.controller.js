@@ -216,7 +216,7 @@ const buildSwipeCard = ({
     ethnicity: profile.ethnicity || [],
     country: profile.country || "Bangladesh",
     city: profile.city || null,
-    location: profile.location || null,
+    // No exact coordinates for other members; distanceKm says how far
     distanceKm,
     aboutMe: profile.aboutMe || "",
     educationLevel: profile.educationLevel || "",

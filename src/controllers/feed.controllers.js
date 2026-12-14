@@ -6,6 +6,8 @@ import { User } from "../models/user.model.js";
 import { Profile } from "../models/profile.model.js";
 import { FeedTopic } from "../models/feedTopic.model.js";
 import { FeedPost } from "../models/feedPost.model.js";
+import { ADMIN_ROLES } from "../constants.js";
+import { recordAudit } from "../services/audit.service.js";
 import { FeedComment } from "../models/feedComment.model.js";
 import { FeedLike } from "../models/feedLike.model.js";
 import { Like } from "../models/like.model.js";
@@ -14,7 +16,6 @@ import { FeedMute } from "../models/feedMute.model.js";
 import { Match } from "../models/match.model.js";
 import { Conversation } from "../models/conversation.model.js";
 import { Block } from "../models/block.model.js";
-import { getEntitlements } from "../services/entitlement.service.js";
 import { isBlockedBetween } from "../services/block.service.js";
 import {
   batchFormatAuthors,
@@ -567,7 +568,8 @@ export const deletePost = asyncHandler(async (req, res) => {
     throw new ApiError(404, "Post not found", [], "POST_NOT_FOUND");
   }
 
-  if (String(post.authorId) !== String(req.user._id) && req.user.role !== "admin") {
+  const byStaff = String(post.authorId) !== String(req.user._id);
+  if (byStaff && !ADMIN_ROLES.includes(req.user.role)) {
     throw new ApiError(403, "Only the author can delete this post", [], "NOT_ALLOWED");
   }
 
@@ -580,6 +582,10 @@ export const deletePost = asyncHandler(async (req, res) => {
     { postId: post._id, isDeleted: false },
     { $set: { isDeleted: true, deletedAt: new Date() } }
   );
+
+  if (byStaff) {
+    await recordAudit({ actor: req.user, action: "feed.post.delete", targetType: "FeedPost", targetId: post._id, note: req.body?.reason || req.query.reason, ip: req.ip });
+  }
 
   return res.status(204).send();
 });
@@ -812,8 +818,12 @@ export const deleteComment = asyncHandler(async (req, res) => {
     throw new ApiError(404, "Comment not found", [], "COMMENT_NOT_FOUND");
   }
 
-  if (String(comment.authorId) !== String(req.user._id) && req.user.role !== "admin") {
+  const byStaff = String(comment.authorId) !== String(req.user._id);
+  if (byStaff && !ADMIN_ROLES.includes(req.user.role)) {
     throw new ApiError(403, "Only the author can delete this comment", [], "NOT_ALLOWED");
+  }
+  if (byStaff) {
+    await recordAudit({ actor: req.user, action: "feed.comment.delete", targetType: "FeedComment", targetId: comment._id, note: req.body?.reason || req.query.reason, ip: req.ip });
   }
 
   comment.isDeleted = true;
@@ -997,16 +1007,11 @@ export const getFeedUserProfile = asyncHandler(async (req, res) => {
           conversationId = convo ? String(convo._id) : null;
         }
       } else {
-        const entitlements = await getEntitlements(req.user._id);
-        if (entitlements.canMessageBeforeMatch) {
-          messageAction = "chat";
-          const convo = await Conversation.findOne({
-            participants: { $all: [req.user._id, targetUser._id], $size: 2 },
-          }).select("_id").lean();
-          conversationId = convo ? String(convo._id) : null;
-        } else {
-          messageAction = "compliment";
-        }
+        messageAction = "chat";
+        const convo = await Conversation.findOne({
+          participants: { $all: [req.user._id, targetUser._id], $size: 2 },
+        }).select("_id").lean();
+        conversationId = convo ? String(convo._id) : null;
       }
     }
   }

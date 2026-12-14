@@ -3,6 +3,7 @@
 // import fs from "fs";
 // import path, { dirname } from "path";
 // import { fileURLToPath } from "url";
+import { ApiError } from "../utils/apiError.js";
 // import { shrink } from "../utils/image.js";
 
 // // __dirname setup for ES Module
@@ -109,9 +110,24 @@ const storage = multer.diskStorage({
   },
 });
 
-// Allow all file types
+// Uploads are served back as-is from /public/upload and the extension decides the Content-Type,
+// so only what the app actually takes gets in: photos, voice messages, ID documents (image or PDF).
+// An .html or .svg would otherwise run script on the API's origin for whoever opens it (e.g. an admin).
+export const ALLOWED_UPLOAD_EXTS = [
+  ".jpg", ".jpeg", ".png", ".webp", ".gif", ".heic", ".heif",
+  ".m4a", ".aac", ".mp3", ".wav", ".ogg", ".oga", ".opus", ".webm", ".mp4", ".3gp", ".amr",
+  ".pdf",
+];
+
+const fileFilter = (req, file, cb) => {
+  const ext = extname(file.originalname || "").toLowerCase();
+  if (ALLOWED_UPLOAD_EXTS.includes(ext)) return cb(null, true);
+  cb(new ApiError(400, "That file type isn't allowed. Send a photo (JPG, PNG, WebP), a voice message, or a PDF."));
+};
+
 export const upload = multer({
   storage,
+  fileFilter,
   limits: {
     fileSize: 30 * 1024 * 1024, // 30 MB per file
     files: 20, // Maximum 20 files per request

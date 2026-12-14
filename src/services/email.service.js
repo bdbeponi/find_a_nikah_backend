@@ -54,7 +54,7 @@ export const sendOtpEmail = async (toEmail, code, purpose = "email_verification"
     password_reset: "Password Reset Code",
   };
 
-  const subject = `${code} is your Find A Nikah ${purposeLabels[purpose] || "Verification Code"}`;
+  const subject = `${code} is your Shuvodristy ${purposeLabels[purpose] || "Verification Code"}`;
 
   const html = `
 <!DOCTYPE html>
@@ -77,7 +77,7 @@ export const sendOtpEmail = async (toEmail, code, purpose = "email_verification"
 <body>
   <div class="container">
     <div class="header">
-      <h1>Find A Nikah</h1>
+      <h1>Shuvodristy</h1>
       <p>Matrimony Platform</p>
     </div>
     <div class="body">
@@ -96,7 +96,7 @@ export const sendOtpEmail = async (toEmail, code, purpose = "email_verification"
       </p>
     </div>
     <div class="footer">
-      &copy; ${new Date().getFullYear()} Find A Nikah. All rights reserved.
+      &copy; ${new Date().getFullYear()} Shuvodristy. All rights reserved.
     </div>
   </div>
 </body>
@@ -106,7 +106,7 @@ export const sendOtpEmail = async (toEmail, code, purpose = "email_verification"
   try {
     const fromAddress = process.env.EMAIL_USER;
     const info = await mailer.sendMail({
-      from: `"Find A Nikah" <${fromAddress}>`,
+      from: `"Shuvodristy" <${fromAddress}>`,
       to: toEmail,
       subject,
       html,

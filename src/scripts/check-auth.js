@@ -636,4 +636,26 @@ assert.ok(
   "an unknown audience falls back to everybody, not to nobody"
 );
 
+// ---- website pages: a saved edit overrides the default field by field
+{
+  const { mergePage } = await import("../controllers/page.controllers.js");
+  assert.equal(mergePage("no-such-page", null), null, "an unknown slug is a 404");
+  const home = mergePage("home", { data: { heroTitle: "Edited" } });
+  assert.equal(home.data.heroTitle, "Edited", "the saved value wins");
+  assert.ok(home.data.pillar1Title, "fields not edited keep their default");
+  assert.equal(home.isBuiltIn, true);
+  const custom = mergePage("faq", { title: "FAQ", isPublished: false });
+  assert.equal(custom.isBuiltIn, false);
+  assert.equal(custom.isPublished, false, "an unpublished custom page stays unpublished");
+}
+
 console.log("✅ check-auth: all assertions passed");
+
+// ---- feed topic slugs
+{
+  const { slugify } = await import("../controllers/topic.controllers.js");
+  assert.equal(slugify("Converts & Reverts!"), "converts-reverts");
+  assert.equal(slugify("  All things marriage "), "all-things-marriage");
+  assert.equal(slugify("!!!"), "");
+  console.log("topics ok");
+}

@@ -5,6 +5,7 @@ import {
   authorizeRoles,
 } from "../middlewares/auth.middlewares.js";
 import { ROLES } from "../constants.js";
+import { createTopic, deleteTopic, listTopicsAdmin, updateTopic } from "../controllers/topic.controllers.js";
 
 import {
   getDashboard,
@@ -45,6 +46,17 @@ import {
   grantSubscription,
   broadcast,
 } from "../controllers/adminContent.controllers.js";
+
+import {
+  listPagesAdmin,
+  getPageAdmin,
+  savePage,
+  deletePage,
+  listContactMessages,
+  setContactMessageHandled,
+  uploadPageImage,
+} from "../controllers/page.controllers.js";
+import { upload } from "../middlewares/multer.middlewares.js";
 
 const router = Router();
 
@@ -106,6 +118,21 @@ router.route("/notifications").post(canBill, broadcast);
 
 // Read-only history of everything above
 router.route("/audit-log").get(listAuditLog);
+
+// Website pages. Editing is admin and above, the same bar as broadcasts: a page
+// is public the moment it is saved.
+router.route("/pages").get(listPagesAdmin);
+router.route("/page-images").post(canBill, upload.single("image"), uploadPageImage);
+router
+  .route("/pages/:slug")
+  .get(getPageAdmin)
+  .put(canBill, savePage)
+  .delete(canBill, deletePage);
+// Feed topics. Members can only post into a topic, so the feed is empty until one exists.
+router.route("/topics").get(listTopicsAdmin).post(canBill, createTopic);
+router.route("/topics/:id").patch(canBill, updateTopic).delete(canBill, deleteTopic);
+router.route("/contact-messages").get(listContactMessages);
+router.route("/contact-messages/:id").patch(setContactMessageHandled);
 
 // Team
 router.route("/staff").get(getStaff).post(createStaff);
