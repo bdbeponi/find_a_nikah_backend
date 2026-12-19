@@ -178,6 +178,11 @@ const profileSchema = new Schema(
 
     isDiscoverable: { type: Boolean, default: true },
 
+    // Made by staff from the admin panel (owner's request, 2026-12): listed after members'
+    // own profiles, labelled "Added by Shuvodristy", and kept out of the swipe deck because
+    // nobody signs in to answer likes or messages.
+    addedByAdmin: { type: Boolean, default: false },
+
     publishedAt: { type: Date },
 
     // 0-100, recomputed on save. Drives the "complete your profile" nudge and

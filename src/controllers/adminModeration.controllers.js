@@ -18,7 +18,12 @@ import { User } from "../models/user.model.js";
 import { recordAudit } from "../services/audit.service.js";
 import { notify } from "../services/notification.service.js";
 import { revokeAllForUser } from "../services/auth.service.js";
+import { checkDateOfBirth, pickProfileFields, refreshCompleteness } from "./profile.controllers.js";
+import crypto from "crypto";
+import fs from "fs";
 import {
+  UPLOAD_DIR,
+  GENDERS,
   ACCOUNT_STATUS,
   PROFILE_STATUS,
   PROFILE_STATUSES,
@@ -478,7 +483,89 @@ const listAuditLog = asyncHandler(async (req, res) => {
   );
 });
 
+/**
+ * POST /api/v1/admin/profiles  (multipart: `data` = JSON of the sign-up answers, `photos` = up to 6 files)
+ *
+ * A profile staff add for someone, published straight away and marked addedByAdmin so search
+ * lists it after members' own and the site labels it. The account gets a random password
+ * nobody knows: it cannot be signed in to.
+ */
+const createAdminProfile = asyncHandler(async (req, res) => {
+  const files = Array.isArray(req.files) ? req.files : [];
+  const dropFile = () => files.forEach((file) => fs.unlink(file.path, () => {}));
+  let body = req.body || {};
+  if (typeof body.data === "string") {
+    try { body = JSON.parse(body.data); } catch { body = {}; }
+  }
+  const fullName = String(body.fullName || "").trim();
+  const phone = body.phone ? String(body.phone).replace(/[^\d+]/g, "") : undefined;
+  const bad =
+    (!fullName && "Name is required") ||
+    (!GENDERS.includes(body.gender) && "Choose a gender") ||
+    checkDateOfBirth(body.dateOfBirth) ||
+    (phone && !/^\+?\d{8,15}$/.test(phone) && "Phone number is not valid") ||
+    (phone && (await User.exists({ phone })) && "That phone number already has an account");
+  if (bad) { dropFile(); throw new ApiError(400, bad); }
+
+  const user = new User({
+    fullName,
+    gender: body.gender,
+    phone,
+    password: crypto.randomBytes(24).toString("hex"),
+    isOnboardingComplete: true,
+    onboardingStep: 99,
+  });
+  const fields = pickProfileFields(body);
+  delete fields.images;
+  delete fields.location;
+  if (fields.heightCm !== undefined) fields.heightCm = Number(fields.heightCm) || undefined;
+  const profile = new Profile({
+    ...fields,
+    userId: user._id,
+    gender: body.gender,
+    profileStatus: PROFILE_STATUS.PUBLISHED,
+    publishedAt: new Date(),
+    isOnboardingCompleted: true,
+    addedByAdmin: true,
+  });
+  try {
+    await profile.validate();
+  } catch (e) {
+    dropFile();
+    throw new ApiError(400, Object.values(e.errors || {})[0]?.message || "Check the profile details");
+  }
+
+  await user.save();
+  try {
+    await profile.save();
+    await ProfilePhoto.insertMany(files.map((file, i) => ({
+      userId: user._id,
+      url: `${UPLOAD_DIR}/${file.filename}`,
+      storageKey: file.filename,
+      sizeBytes: file.size,
+      isApproved: true,
+      isPrimary: i === 0,
+    })));
+  } catch (e) {
+    await Promise.all([User.deleteOne({ _id: user._id }), Profile.deleteOne({ userId: user._id })]);
+    dropFile();
+    throw e;
+  }
+  await refreshCompleteness(user._id);
+
+  await recordAudit({
+    actor: req.user,
+    action: "profile.created_by_admin",
+    targetType: "Profile",
+    targetId: profile._id,
+    after: { fullName, gender: body.gender },
+  });
+
+  return res.status(201).json(new ApiResponse(201, { profileId: profile._id, userId: user._id }, "Profile added"));
+});
+
 export {
+  createAdminProfile,
   listProfiles,
   getProfile,
   setProfileStatus,

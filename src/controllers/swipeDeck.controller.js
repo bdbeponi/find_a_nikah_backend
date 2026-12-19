@@ -323,6 +323,7 @@ export const getSwipeCards = asyncHandler(async (req, res) => {
   const filter = {
     profileStatus: statusFilter,
     isDiscoverable: true,
+    addedByAdmin: { $ne: true }, // nobody answers swipes on staff-made profiles
     gender: targetGender,
     userId: { $nin: excludedUserIds },
   };
@@ -330,6 +331,7 @@ export const getSwipeCards = asyncHandler(async (req, res) => {
   // If a specific profileId or userId is requested, target only that profile
   if (specificProfileId) {
     filter._id = specificProfileId;
+    delete filter.addedByAdmin;
     delete filter.userId;
     delete filter.gender;
   } else if (specificUserId) {

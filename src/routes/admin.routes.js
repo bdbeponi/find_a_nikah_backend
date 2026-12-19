@@ -21,6 +21,7 @@ import {
 } from "../controllers/admin.controllers.js";
 
 import {
+  createAdminProfile,
   listProfiles,
   getProfile,
   setProfileStatus,
@@ -78,7 +79,7 @@ router.route("/users/:id/verify").patch(setMemberVerification);
 router.route("/users/:id/sign-out").post(signOutMember);
 
 // Moderation queues
-router.route("/profiles").get(listProfiles);
+router.route("/profiles").get(listProfiles).post(upload.array("photos", 6), createAdminProfile);
 router.route("/profiles/:id").get(getProfile);
 router.route("/profiles/:id/status").patch(setProfileStatus);
 

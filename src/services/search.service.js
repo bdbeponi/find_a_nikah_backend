@@ -150,10 +150,11 @@ export const preferenceToFilter = (preference, { now } = {}) => {
 };
 
 /** Sort orders the search offers, as an allow-list. */
+// addedByAdmin first in every order: members' own profiles (false/missing) before staff-made ones.
 export const SORTS = {
-  newest: { publishedAt: -1 },
-  active: { updatedAt: -1 },
-  complete: { completeness: -1, publishedAt: -1 },
+  newest: { addedByAdmin: 1, publishedAt: -1 },
+  active: { addedByAdmin: 1, updatedAt: -1 },
+  complete: { addedByAdmin: 1, completeness: -1, publishedAt: -1 },
 };
 
 export const pickSort = (value) => SORTS[value] || SORTS.newest;

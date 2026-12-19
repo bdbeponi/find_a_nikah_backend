@@ -126,7 +126,7 @@ export const getFeaturedProfiles = asyncHandler(async (req, res) => {
     profileStatus: PROFILE_STATUS.PUBLISHED,
     isDiscoverable: true,
   })
-    .sort({ completeness: -1, publishedAt: -1 })
+    .sort({ addedByAdmin: 1, completeness: -1, publishedAt: -1 })
     .limit(10)
     .lean();
 
@@ -185,6 +185,7 @@ export const toCards = async (profiles) => {
     return {
       userId: profile.userId,
       profileId: profile._id,
+      addedByAdmin: Boolean(profile.addedByAdmin),
       fullName: user?.fullName || "Member",
       isVerified: user?.isVerified ?? false,
       isIdVerified: Boolean(user?.isIdVerified || approvedIdSet.has(key)),
@@ -315,7 +316,7 @@ const getRecommendations = asyncHandler(async (req, res) => {
 
   const [profiles, totalCount] = await Promise.all([
     Profile.find(filter)
-      .sort({ completeness: -1, publishedAt: -1 })
+      .sort({ addedByAdmin: 1, completeness: -1, publishedAt: -1 })
       .skip(skip)
       .limit(limit)
       .lean(),
@@ -806,7 +807,7 @@ const getLikedSimilar = asyncHandler(async (req, res) => {
 
   const [profiles, totalCount] = await Promise.all([
     Profile.find(filter)
-      .sort({ completeness: -1, publishedAt: -1 })
+      .sort({ addedByAdmin: 1, completeness: -1, publishedAt: -1 })
       .skip(skip)
       .limit(limit)
       .lean(),
@@ -998,7 +999,7 @@ const getLiveUsers = asyncHandler(async (req, res) => {
 
   const [profiles, totalCount] = await Promise.all([
     Profile.find(filter)
-      .sort({ publishedAt: -1 })
+      .sort({ addedByAdmin: 1, publishedAt: -1 })
       .skip(skip)
       .limit(limit)
       .lean(),
@@ -1140,7 +1141,7 @@ const getJustJoined = asyncHandler(async (req, res) => {
 
   const [profiles, totalCount] = await Promise.all([
     Profile.find(filter)
-      .sort({ createdAt: -1 })
+      .sort({ addedByAdmin: 1, createdAt: -1 })
       .skip(skip)
       .limit(limit)
       .lean(),
