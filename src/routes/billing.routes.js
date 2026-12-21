@@ -1,5 +1,6 @@
 import { Router } from "express";
 import { verifyJWT } from "../middlewares/auth.middlewares.js";
+import { cache } from "../utils/cache.js";
 import {
   listPlans,
   getPlan,
@@ -19,8 +20,8 @@ import {
  * marketing site.
  */
 export const planRouter = Router();
-planRouter.route("/").get(listPlans);
-planRouter.route("/:slug").get(getPlan);
+planRouter.route("/").get(cache(300), listPlans);
+planRouter.route("/:slug").get(cache(300), getPlan);
 
 /**
  * Payments are the one router here that cannot take a blanket guard: the
@@ -36,7 +37,7 @@ paymentRouter.route("/:id/confirm").post(verifyJWT, confirmPaymentDev);
 
 export const subscriptionRouter = Router();
 // Catalog alias available without auth or with auth
-subscriptionRouter.route("/plans").get(listPlans);
+subscriptionRouter.route("/plans").get(cache(300), listPlans);
 
 subscriptionRouter.use(verifyJWT);
 subscriptionRouter.route("/me").get(getMySubscription);

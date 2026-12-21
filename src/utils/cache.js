@@ -22,11 +22,35 @@ import Redis from "ioredis";
  * a failure just means the request goes to the database as usual.
  */
 const PREFIX = "findanikah:cache:";
+const MEM_MAX_KEYS = 500;
 
 export const usingCache = Boolean(process.env.REDIS_URL);
 
 let client = null;
+let redisReady = false;
 let complained = false;
+
+// In-memory fallback when REDIS_URL is unset or Redis is unreachable so public
+// endpoints stay fast even against a remote MongoDB host.
+const memCache = new Map();
+
+const memGet = (key) => {
+  const entry = memCache.get(key);
+  if (!entry) return null;
+  if (Date.now() > entry.expiresAt) {
+    memCache.delete(key);
+    return null;
+  }
+  return entry.value;
+};
+
+const memSet = (key, value, ttl) => {
+  if (memCache.size >= MEM_MAX_KEYS && !memCache.has(key)) {
+    const oldest = memCache.keys().next().value;
+    if (oldest !== undefined) memCache.delete(oldest);
+  }
+  memCache.set(key, { value, expiresAt: Date.now() + ttl * 1000 });
+};
 
 const connect = () => {
   if (!usingCache || client) return client;
@@ -41,12 +65,14 @@ const connect = () => {
   });
 
   client.on("error", (err) => {
+    redisReady = false;
     if (!complained) {
       complained = true;
-      console.warn(`⚠️  Redis unavailable (${err.message}) - serving from MongoDB`);
+      console.warn(`⚠️  Redis unavailable (${err.message}) - using in-memory cache`);
     }
   });
   client.on("ready", () => {
+    redisReady = true;
     complained = false;
     console.log("✅ Redis connected - public reads are cached");
   });
@@ -57,12 +83,15 @@ const connect = () => {
 /** Used by the check script to run the logic against a stand-in. */
 export const setClient = (stub) => {
   client = stub;
+  redisReady = Boolean(stub);
 };
 
 const safe = async (run, fallback = null) => {
   if (!usingCache && !client) return fallback;
+  const conn = connect();
+  if (!redisReady && !conn) return fallback;
   try {
-    return await run(connect());
+    return await run(conn);
   } catch {
     return fallback;
   }
@@ -87,10 +116,13 @@ export const shouldCache = (req) => req.method === "GET" && !isAuthed(req);
 export const cache =
   (ttl = 60) =>
   async (req, res, next) => {
-    if ((!usingCache && !client) || !shouldCache(req)) return next();
+    if (!shouldCache(req)) return next();
 
     const key = cacheKey(req);
-    const hit = await safe((c) => c.get(key));
+    const useRedis = Boolean(client && redisReady) || usingCache;
+    const hit = useRedis
+      ? (await safe((c) => c.get(key))) ?? memGet(key)
+      : memGet(key);
 
     if (hit) {
       res.set("X-Cache", "HIT");
@@ -102,8 +134,12 @@ export const cache =
     const send = res.json.bind(res);
     res.json = (body) => {
       if (res.statusCode === 200) {
-        // Not awaited: the user should not wait on the cache write.
-        safe((c) => c.set(key, JSON.stringify(body), "EX", ttl));
+        const serialized = JSON.stringify(body);
+        memSet(key, serialized, ttl);
+        if (useRedis) {
+          // Not awaited: the user should not wait on the cache write.
+          safe((c) => c.set(key, serialized, "EX", ttl));
+        }
       }
       return send(body);
     };
@@ -112,8 +148,9 @@ export const cache =
   };
 
 /** Drops every cached response. Called after a write; rare by design. */
-export const clearCache = async () =>
-  safe(async (c) => {
+export const clearCache = async () => {
+  memCache.clear();
+  return safe(async (c) => {
     let cursor = "0";
     do {
       const [next, keys] = await c.scan(cursor, "MATCH", `${PREFIX}*`, "COUNT", 200);
@@ -121,7 +158,8 @@ export const clearCache = async () =>
       if (keys.length) await c.unlink(...keys);
     } while (cursor !== "0");
     return true;
-  });
+  }, true);
+};
 
 /**
  * Anything that changes public data empties the cache, once the write has
@@ -129,7 +167,7 @@ export const clearCache = async () =>
  * there is no new endpoint that can quietly forget to do it.
  */
 export const clearCacheOnWrite = (req, res, next) => {
-  if ((!usingCache && !client) || req.method === "GET") return next();
+  if (req.method === "GET") return next();
 
   res.on("finish", () => {
     if (res.statusCode >= 200 && res.statusCode < 300) clearCache();

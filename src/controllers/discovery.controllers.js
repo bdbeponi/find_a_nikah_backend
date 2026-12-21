@@ -89,14 +89,14 @@ export const buildPublicProfile = ({
 /** The card shape for a list. One query for the photos, not one per row. */
 /* ------------------------------------------------- public website showcase */
 
-// A 16px-wide copy of the photo: blurred on the page, and too small to ever be
-// sharpened back. The real photo URL never leaves the server for a visitor.
+// A 64px-wide soft copy of the photo: gently blurred on the page so visitors get
+// a clear sense of the portrait while the full-resolution photo stays private.
 const tinyPhoto = async (url) => {
   if (!url || /^https?:/i.test(url)) return null; // ponytail: local uploads only; fetch remote ones when photos move to a bucket
   const file = path.join(process.cwd(), url.replace(/^\/+/, ""));
   if (!file.startsWith(path.join(process.cwd(), "public", "upload"))) return null;
   try {
-    const buf = await sharp(file).resize(16).jpeg({ quality: 60 }).toBuffer();
+    const buf = await sharp(file).resize(64).jpeg({ quality: 72 }).toBuffer();
     return `data:image/jpeg;base64,${buf.toString("base64")}`;
   } catch {
     return null;
